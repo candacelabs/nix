@@ -1,3 +1,6 @@
+# Bazel output links
+/bazel-*
+
 # Default meson build dir
 /build
 # Meson creates this file too

@@ -1,0 +1,42 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+# The local Nix daemon builds the pinned flake and retains its runtime closure.
+genrule(
+    name = "nix",
+    srcs = glob([
+        ".version",
+        "flake.lock",
+        "flake.nix",
+        "doc/manual/**",
+        "misc/**",
+        "nix-meson-build-support/**",
+        "packaging/**",
+        "scripts/**",
+        "src/**",
+    ]),
+    outs = ["bin/nix"],
+    cmd = """
+        binary="$$PWD/$@"
+        cd "$$(dirname "$$(realpath "$(location flake.nix)")")"
+        nix --extra-experimental-features 'nix-command flakes' build \\
+            --no-write-lock-file --out-link "$$binary.root" .#nix-cli
+        ln -s "$$(readlink "$$binary.root")/bin/nix" "$$binary"
+    """,
+    executable = True,
+    local = True,
+    tags = ["no-cache"],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "nix_smoke",
+    srcs = ["tests/bazel-smoke.sh"],
+    args = [
+        "$(rootpath :nix)",
+        "$(rootpath .version)",
+    ],
+    data = [
+        ".version",
+        ":nix",
+    ],
+)

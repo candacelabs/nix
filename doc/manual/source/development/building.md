@@ -66,6 +66,42 @@ $ nix-build
 
 You can also build Nix for one of the [supported platforms](#platforms).
 
+## Building the CLI with Bazel
+
+On Linux, install Nix with flakes enabled and run these commands from the
+checkout root. Add new source files to Git so the flake can read them.
+
+```console
+$ nix shell .#bazel -c bazel build //:nix
+$ ./bazel-bin/bin/nix --version
+$ nix shell .#bazel -c bazel test //:nix_smoke
+```
+
+Bazel tracks the source files and invokes the locked `nix-cli` flake build
+locally. The CLI uses the libraries in the Nix store. The smoke test checks
+the version and evaluates an expression using the dummy store.
+
+## PostgreSQL build checks
+
+Unix shared-library builds from the flake include libpq. For a standalone
+Meson build, pass `-Dlibstore:postgresql=enabled` and provide libpq through
+pkg-config. To run the adapter test in that build, also pass
+`-Dlibstore:postgresql-tests=true` and put `initdb`, `pg_ctl` and `psql` on
+your PATH.
+
+On 64-bit Linux, run the following checks to verify the generated queries
+and test the adapter and CLI against temporary databases.
+
+```console
+$ nix build .#checks.x86_64-linux.postgresql-queries
+$ nix build .#checks.x86_64-linux.postgresql-store
+$ nix build .#checks.x86_64-linux.postgresql-cli
+```
+
+Use `aarch64-linux` for 64-bit ARM. To regenerate the query header after
+editing the SQL, run `python3 src/libstore/pg-project.py` with sqlc on your
+PATH.
+
 ## Building Nix with flakes
 
 This section assumes you are using Nix with the [`flakes`] and [`nix-command`] experimental features enabled.

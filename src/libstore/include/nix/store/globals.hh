@@ -195,6 +195,21 @@ public:
 
     Setting<bool> useSQLiteWAL{this, !isWSL1(), "use-sqlite-wal", "Whether SQLite should use WAL mode."};
 
+    Setting<std::string> storeDbPostgresService{
+        this,
+        "",
+        "store-db-postgres-service",
+        R"(
+          Use the named libpq service for local store metadata. The default
+          empty value selects SQLite. This requires Nix built with PostgreSQL
+          support and a dedicated database with the Nix schema installed.
+
+          Set this in trusted configuration before opening a new local store.
+          Use a separate database for each store. Keep credentials in the
+          service's protected configuration. The daemon ignores client
+          overrides. Existing stores require an offline migration.
+        )"};
+
     Setting<bool> keepFailed{this, false, "keep-failed", "Whether to keep temporary directories of failed builds."};
 
     /**

@@ -1,0 +1,8 @@
+version: "2"
+sql:
+  - engine: postgresql
+    schema: pg-001-store.sql
+    queries: pg-queries.sql
+    gen:
+      json:
+        out: generated

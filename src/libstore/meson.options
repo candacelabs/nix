@@ -1,6 +1,20 @@
 # vim: filetype=meson
 
 option(
+  'postgresql',
+  type : 'feature',
+  value : 'disabled',
+  description : 'Build support for PostgreSQL local store metadata using libpq',
+)
+
+option(
+  'postgresql-tests',
+  type : 'boolean',
+  value : false,
+  description : 'Test the PostgreSQL adapter against a temporary local server',
+)
+
+option(
   'embedded-sandbox-shell',
   type : 'boolean',
   value : false,

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 system=$(nix eval --raw --impure --expr builtins.currentSystem)
+if [[ $system == x86_64-linux ]]; then
+  nix shell .#bazel -c bazel --batch test //:nix_smoke --test_output=errors
+fi
 nix eval --json ".#checks.$system" --apply builtins.attrNames | \
   jq -r '.[]' | \
   xargs -P0 -I '{}' sh -c "nix build -L .#checks.$system.{} || { echo 'FAILED: \033[0;31mnix build -L .#checks.$system.{}\\033[0m'; kill 0; }"
