@@ -1,0 +1,4 @@
+# The local flake build needs the caller's Nix installation and cache.
+build --action_env=PATH
+build --action_env=HOME
+build --action_env=NIX_REMOTE

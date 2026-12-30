@@ -290,6 +290,9 @@ struct ClientSettings
                     if (parseFeatures(tokenizeString<StringSet>(value))
                         != experimentalFeatureSettings.experimentalFeatures.get())
                         debug("Ignoring the client-specified experimental features");
+                } else if (name == settings.storeDbPostgresService.name) {
+                    // Database selection belongs to the daemon, even for trusted clients.
+                    debug("Ignoring the client-specified store-db-postgres-service");
                 } else if (name == "plugin-files") {
                     warn(
                         "Ignoring the client-specified plugin-files.\n"

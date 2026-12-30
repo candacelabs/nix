@@ -55,6 +55,12 @@
 #include "nix/util/strings.hh"
 
 #include "store-config-private.hh"
+#include "local-store-db.hh"
+
+#if HAVE_POSTGRESQL
+#  include <boost/uuid/random_generator.hpp>
+#  include <boost/uuid/uuid_io.hpp>
+#endif
 
 namespace nix {
 
@@ -103,26 +109,79 @@ bool LocalStoreConfig::getDefaultRequireSigs()
     return settings.requireSigs;
 }
 
-struct LocalStore::State::Stmts
+struct LocalStore::State::Stmts : LocalStoreDatabase
 {
-    /* Some precompiled SQLite statements. */
-    SQLiteStmt RegisterValidPath;
-    SQLiteStmt UpdatePathInfo;
-    SQLiteStmt AddReference;
-    SQLiteStmt QueryPathInfo;
-    SQLiteStmt QueryReferences;
-    SQLiteStmt QueryReferrers;
-    SQLiteStmt InvalidatePath;
-    SQLiteStmt AddDerivationOutput;
-    SQLiteStmt RegisterRealisedOutput;
-    SQLiteStmt UpdateRealisedOutput;
-    SQLiteStmt DeleteRealisedOutputByName;
-    SQLiteStmt QueryValidDerivers;
-    SQLiteStmt QueryDerivationOutputs;
-    SQLiteStmt QueryRealisedOutput;
-    SQLiteStmt QueryPathFromHashPart;
-    SQLiteStmt QueryValidPaths;
+    Statement RegisterValidPath{*this, "RegisterValidPath"};
+    Statement UpdatePathInfo{*this, "UpdatePathInfo"};
+    Statement AddReference{*this, "AddReference"};
+    Statement QueryPathInfo{*this, "QueryPathInfo"};
+    Statement QueryReferences{*this, "QueryReferences"};
+    Statement QueryReferrers{*this, "QueryReferrers"};
+    Statement InvalidatePath{*this, "InvalidatePath"};
+    Statement AddDerivationOutput{*this, "AddDerivationOutput"};
+    Statement RegisterRealisedOutput{*this, "RegisterRealisedOutput"};
+    Statement UpdateRealisedOutput{*this, "UpdateRealisedOutput"};
+    Statement DeleteRealisedOutputByName{*this, "DeleteRealisedOutputByName"};
+    Statement QueryValidDerivers{*this, "QueryValidDerivers"};
+    Statement QueryDerivationOutputs{*this, "QueryDerivationOutputs"};
+    Statement QueryRealisedOutput{*this, "QueryRealisedOutput"};
+    Statement QueryPathFromHashPart{*this, "QueryPathFromHashPart"};
+    Statement QueryValidPaths{*this, "QueryValidPaths"};
 };
+
+#if HAVE_POSTGRESQL
+static void openPostgresStore(
+    LocalStoreDatabase & db,
+    const std::filesystem::path & dbDir,
+    const std::filesystem::path & storeDir,
+    bool readOnly)
+{
+    const auto marker = dbDir / "postgresql";
+    const auto pending = dbDir / "postgresql.pending";
+    const auto schema = dbDir / "schema";
+    const auto & service = settings.storeDbPostgresService.get();
+    if (service.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-") != std::string::npos)
+        throw Error("store-db-postgres-service must be a libpq service name");
+
+    if (pathExists(dbDir / "db.sqlite") || pathExists(dbDir / "db.sqlite-wal")
+        || pathExists(dbDir / "db.sqlite-shm") || pathExists(dbDir / "db.sqlite-journal"))
+        throw Error("offline migration required before using PostgreSQL with an existing SQLite store");
+
+    const bool initialized = pathExists(marker);
+    const bool claiming = pathExists(pending);
+    const bool hasSchema = pathExists(schema);
+    if ((hasSchema && readFile(schema) != "postgresql") || (initialized && (!hasSchema || claiming))
+        || (hasSchema && !initialized && !claiming))
+        throw Error("inconsistent PostgreSQL local store metadata in '%s'", PathFmt(dbDir));
+    if (!initialized && readOnly)
+        throw Error("cannot initialize a PostgreSQL store in read-only mode");
+
+    db.postgres = std::make_unique<PgStore>(service, readOnly);
+    if (initialized) {
+        db.exec("VerifyStore", {readFile(marker)});
+        return;
+    }
+
+    // Persist the identity before claiming the database. If the process
+    // stops between the claim and the rename, the next open retries with
+    // the same identity. Older Nix versions reject the non-numeric schema.
+    if (!claiming) {
+        for (auto & entry : std::filesystem::directory_iterator(storeDir))
+            if (entry.path().filename() != ".links")
+                throw Error("cannot initialize PostgreSQL metadata for a non-empty store");
+        auto uuid = boost::uuids::to_string(boost::uuids::random_generator{}());
+        writeFile(pending, uuid, 0600, FsSync::Yes, FinalSymlink::DontFollow);
+        syncParent(pending);
+    }
+    if (!hasSchema) {
+        writeFile(schema, "postgresql", 0666, FsSync::Yes, FinalSymlink::DontFollow);
+        syncParent(schema);
+    }
+    db.exec("ClaimStore", {readFile(pending)});
+    renameFile(pending, marker);
+    syncParent(marker);
+}
+#endif
 
 LocalStore::LocalStore(ref<const Config> config)
     : Store{*config}
@@ -258,6 +317,25 @@ LocalStore::LocalStore(ref<const Config> config)
         lockFile(globalLock.get(), ltRead, true);
     }
 
+    // Serialize initialization across both backends before creating any
+    // metadata. Established stores take only the usual shared big-lock.
+    const bool usePostgres = !settings.storeDbPostgresService.get().empty();
+    AutoCloseFD initLock;
+    if (!config->readOnly && (!pathExists(schemaPath) || (usePostgres && !pathExists(dbDir / "postgresql")))) {
+        initLock = openLockFile(dbDir / "store-init.lock", true);
+        lockFile(initLock.get(), ltWrite, true);
+    }
+    if (usePostgres) {
+#if HAVE_POSTGRESQL
+        openPostgresStore(*state->stmts, dbDir, config->realStoreDir.get(), config->readOnly);
+        return;
+#else
+        throw Error("store-db-postgres-service requires Nix built with PostgreSQL support");
+#endif
+    }
+    if (pathExists(dbDir / "postgresql") || pathExists(dbDir / "postgresql.pending"))
+        throw Error("this store requires store-db-postgres-service");
+
     /* Check the current database schema and if necessary do an
        upgrade.  */
     int curSchema = getSchema();
@@ -290,6 +368,8 @@ LocalStore::LocalStore(ref<const Config> config)
     }
 
     else if (curSchema < nixSchemaVersion) {
+        // Never wait for the exclusive big-lock while holding the startup lock.
+        initLock = AutoCloseFD{};
         if (curSchema < 5)
             throw Error(
                 "Your Nix store has a database in Berkeley DB format,\n"
@@ -685,6 +765,10 @@ void LocalStore::registerDrvOutputUnchecked(const Realisation & info)
     experimentalFeatureSettings.require(Xp::CaDerivations);
     retrySQLite<void>([&]() {
         auto state(_state->lock());
+        // Merge signatures atomically across PostgreSQL sessions.
+        std::optional<LocalStoreDatabase::Transaction> txn;
+        if (state->stmts->isPostgres())
+            txn.emplace(*state->stmts, state->db);
         if (auto oldR = queryRealisation_(*state, info.id)) {
             if (info.isCompatibleWith(*oldR)) {
                 auto combinedSignatures = oldR->signatures;
@@ -712,6 +796,8 @@ void LocalStore::registerDrvOutputUnchecked(const Realisation & info)
                 .apply(concatStringsSep(" ", info.signatures.toStrings()))
                 .exec();
         }
+        if (txn)
+            txn->commit();
     });
 }
 
@@ -720,7 +806,7 @@ void LocalStore::deleteBuildTraces(const std::set<DrvOutput> & keys)
     experimentalFeatureSettings.require(Xp::CaDerivations);
     retrySQLite<void>([&]() {
         auto state(_state->lock());
-        SQLiteTxn txn(state->db);
+        LocalStoreDatabase::Transaction txn(*state->stmts, state->db);
         for (const auto & key : keys) {
             state->stmts->DeleteRealisedOutputByName.use().apply(key.drvPath.to_string()).apply(key.outputName).exec();
         }
@@ -743,7 +829,7 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
             "cannot add path '%s' to the Nix store because it claims to be content-addressed but isn't",
             printStorePath(info.path));
 
-    state.stmts->RegisterValidPath.use()
+    uint64_t id = state.stmts->RegisterValidPath.use()
         .apply(printStorePath(info.path))
         .apply(info.narHash.to_string(HashFormat::Base16, true))
         .apply(info.registrationTime == 0 ? time(nullptr) : info.registrationTime)
@@ -752,8 +838,7 @@ uint64_t LocalStore::addValidPath(State & state, const ValidPathInfo & info)
         .apply(info.ultimate ? 1 : 0, info.ultimate)
         .apply(concatStringsSep(" ", info.sigs.toStrings()), !info.sigs.get().empty())
         .apply(renderContentAddress(info.ca), (bool) info.ca)
-        .exec();
-    uint64_t id = state.db.getLastInsertedRowId();
+        .insertReturningId(state.db);
 
     /* If this is a derivation, then store the derivation outputs in
        the database.  This is useful for the garbage collector: it can
@@ -796,7 +881,8 @@ void LocalStore::queryPathInfoUncached(
 std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & state, const StorePath & path)
 {
     /* Get the path info. */
-    auto useQueryPathInfo(state.stmts->QueryPathInfo.use().apply(printStorePath(path)));
+    auto useQueryPathInfo = state.stmts->QueryPathInfo.use();
+    useQueryPathInfo.apply(printStorePath(path));
 
     if (!useQueryPathInfo.next())
         return std::shared_ptr<ValidPathInfo>();
@@ -814,25 +900,23 @@ std::shared_ptr<const ValidPathInfo> LocalStore::queryPathInfoInternal(State & s
 
     info->registrationTime = useQueryPathInfo.getInt(2);
 
-    auto s = (const char *) sqlite3_column_text(state.stmts->QueryPathInfo, 3);
-    if (s)
-        info->deriver = parseStorePath(s);
+    if (!useQueryPathInfo.isNull(3))
+        info->deriver = parseStorePath(useQueryPathInfo.getStr(3));
 
     /* Note that narSize = NULL yields 0. */
     info->narSize = useQueryPathInfo.getInt(4);
 
     info->ultimate = useQueryPathInfo.getInt(5) == 1;
 
-    s = (const char *) sqlite3_column_text(state.stmts->QueryPathInfo, 6);
-    if (s)
-        info->sigs = NamedSignatures::parse(tokenizeString<StringSet>(s, " "));
+    if (!useQueryPathInfo.isNull(6))
+        info->sigs = NamedSignatures::parse(tokenizeString<StringSet>(useQueryPathInfo.getStr(6), " "));
 
-    s = (const char *) sqlite3_column_text(state.stmts->QueryPathInfo, 7);
-    if (s)
-        info->ca = ContentAddress::parseOpt(s);
+    if (!useQueryPathInfo.isNull(7))
+        info->ca = ContentAddress::parseOpt(useQueryPathInfo.getStr(7));
 
     /* Get the references. */
-    auto useQueryReferences(state.stmts->QueryReferences.use().apply(id));
+    auto useQueryReferences = state.stmts->QueryReferences.use();
+    useQueryReferences.apply(id);
 
     while (useQueryReferences.next())
         info->references.insert(parseStorePath(useQueryReferences.getStr(0)));
@@ -855,7 +939,8 @@ void LocalStore::updatePathInfo(State & state, const ValidPathInfo & info)
 
 uint64_t LocalStore::queryValidPathId(State & state, const StorePath & path)
 {
-    auto use(state.stmts->QueryPathInfo.use().apply(printStorePath(path)));
+    auto use = state.stmts->QueryPathInfo.use();
+    use.apply(printStorePath(path));
     if (!use.next())
         throw InvalidPath("path '%s' is not valid", printStorePath(path));
     return use.getInt(0);
@@ -894,7 +979,8 @@ StorePathSet LocalStore::queryAllValidPaths()
 
 void LocalStore::queryReferrers(State & state, const StorePath & path, StorePathSet & referrers)
 {
-    auto useQueryReferrers(state.stmts->QueryReferrers.use().apply(printStorePath(path)));
+    auto useQueryReferrers = state.stmts->QueryReferrers.use();
+    useQueryReferrers.apply(printStorePath(path));
 
     while (useQueryReferrers.next())
         referrers.insert(parseStorePath(useQueryReferrers.getStr(0)));
@@ -910,7 +996,8 @@ StorePathSet LocalStore::queryValidDerivers(const StorePath & path)
     return retrySQLite<StorePathSet>([&]() {
         auto state(_state->lock());
 
-        auto useQueryValidDerivers(state->stmts->QueryValidDerivers.use().apply(printStorePath(path)));
+        auto useQueryValidDerivers = state->stmts->QueryValidDerivers.use();
+        useQueryValidDerivers.apply(printStorePath(path));
 
         StorePathSet derivers;
         while (useQueryValidDerivers.next())
@@ -967,14 +1054,15 @@ std::optional<StorePath> LocalStore::queryPathFromHashPart(const std::string & h
     return retrySQLite<std::optional<StorePath>>([&]() -> std::optional<StorePath> {
         auto state(_state->lock());
 
-        auto useQueryPathFromHashPart(state->stmts->QueryPathFromHashPart.use().apply(prefix));
+        auto useQueryPathFromHashPart = state->stmts->QueryPathFromHashPart.use();
+        useQueryPathFromHashPart.apply(prefix);
 
         if (!useQueryPathFromHashPart.next())
             return {};
 
-        const char * s = (const char *) sqlite3_column_text(state->stmts->QueryPathFromHashPart, 0);
-        if (s && prefix.compare(0, prefix.size(), s, prefix.size()) == 0)
-            return parseStorePath(s);
+        auto path = useQueryPathFromHashPart.getStr(0);
+        if (path.starts_with(prefix))
+            return parseStorePath(path);
         return {};
     });
 }
@@ -998,7 +1086,7 @@ void LocalStore::registerValidPaths(const ValidPathInfos & infos)
     return retrySQLite<void>([&]() {
         auto state(_state->lock());
 
-        SQLiteTxn txn(state->db);
+        LocalStoreDatabase::Transaction txn(*state->stmts, state->db);
         StorePathSet paths;
 
         for (auto & [_, i] : infos) {
@@ -1468,7 +1556,7 @@ void LocalStore::invalidatePathChecked(const StorePath & path)
     retrySQLite<void>([&]() {
         auto state(_state->lock());
 
-        SQLiteTxn txn(state->db);
+        LocalStoreDatabase::Transaction txn(*state->stmts, state->db);
 
         if (isValidPath_(*state, path)) {
             StorePathSet referrers;
@@ -1686,7 +1774,11 @@ std::optional<TrustedFlag> LocalStore::isTrustedClient()
 
 void LocalStore::vacuumDB()
 {
-    _state->lock()->db.exec("vacuum");
+    auto state = _state->lock();
+    if (state->stmts->isPostgres())
+        state->stmts->exec("Vacuum");
+    else
+        state->db.exec("vacuum");
 }
 
 void LocalStore::addSignatures(const StorePath & storePath, const NamedSignatures & sigs)
@@ -1694,7 +1786,7 @@ void LocalStore::addSignatures(const StorePath & storePath, const NamedSignature
     retrySQLite<void>([&]() {
         auto state(_state->lock());
 
-        SQLiteTxn txn(state->db);
+        LocalStoreDatabase::Transaction txn(*state->stmts, state->db);
 
         auto info = std::const_pointer_cast<ValidPathInfo>(queryPathInfoInternal(*state, storePath));
         if (!info)
@@ -1714,13 +1806,15 @@ void LocalStore::addSignatures(const StorePath & storePath, const NamedSignature
 std::optional<std::pair<int64_t, UnkeyedRealisation>>
 LocalStore::queryRealisationCore_(LocalStore::State & state, const DrvOutput & id)
 {
-    auto useQueryRealisedOutput(
-        state.stmts->QueryRealisedOutput.use().apply(id.drvPath.to_string()).apply(id.outputName));
+    auto useQueryRealisedOutput = state.stmts->QueryRealisedOutput.use();
+    useQueryRealisedOutput.apply(id.drvPath.to_string()).apply(id.outputName);
     if (!useQueryRealisedOutput.next())
         return std::nullopt;
     auto realisationDbId = useQueryRealisedOutput.getInt(0);
     auto outputPath = parseStorePath(useQueryRealisedOutput.getStr(1));
-    auto signatures = tokenizeString<StringSet>(useQueryRealisedOutput.getStr(2));
+    StringSet signatures;
+    if (!useQueryRealisedOutput.isNull(2))
+        signatures = tokenizeString<StringSet>(useQueryRealisedOutput.getStr(2));
 
     return {
         {realisationDbId,
