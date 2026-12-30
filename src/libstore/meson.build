@@ -157,6 +157,18 @@ deps_public += nlohmann_json
 sqlite = dependency('sqlite3', 'sqlite', version : '>=3.6.19')
 deps_private += sqlite
 
+postgresql = dependency(
+  'libpq',
+  required : get_option('postgresql').disable_if(
+    host_machine.system() == 'windows',
+    error_message : 'PostgreSQL support requires Unix',
+  ),
+)
+configdata_priv.set('HAVE_POSTGRESQL', postgresql.found().to_int())
+if postgresql.found()
+  deps_private += postgresql
+endif
+
 s3_aws_auth = get_option('s3-aws-auth')
 aws_crt_cpp = dependency(
   'aws-crt-cpp',
@@ -344,6 +356,28 @@ sources = files(
   'worker-protocol-connection.cc',
   'worker-protocol.cc',
 )
+
+if postgresql.found()
+  sources += files('pg-store.cc')
+endif
+
+if get_option('postgresql-tests')
+  if not postgresql.found()
+    error('postgresql-tests requires PostgreSQL support')
+  endif
+  pg_test = executable(
+    'pg-store-test',
+    'pg-test.cc',
+    'pg-store.cc',
+    dependencies : [dependency('nix-util'), dependency('threads'), postgresql],
+  )
+  test(
+    'pg-store',
+    find_program('bash'),
+    args : [files('pg-test.sh'), pg_test, files('pg-001-store.sql')],
+    timeout : 120,
+  )
+endif
 
 # AWS credentials code requires AWS CRT, so only compile when enabled
 if s3_aws_auth.enabled()

@@ -103,6 +103,9 @@
               # ''tests/(?!nixos/).*\.nix''
               "^src/[^/]*-tests/data/.*$"
 
+              # The sqlc projection is checked byte for byte by postgresql-queries.
+              "^src/libstore/pg-queries.hh$"
+
               # Don't format vendored code
               ''^doc/manual/redirects\.js$''
               ''^doc/manual/theme/highlight\.js$''

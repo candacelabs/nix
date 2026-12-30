@@ -14,6 +14,7 @@
   aws-crt-cpp,
   libseccomp,
   nlohmann_json,
+  postgresql,
   sqlite,
   cmake, # for resolving aws-crt-cpp dep
 
@@ -34,6 +35,8 @@
       "${pkgsStatic.bash}/bin/bash"
     else
       null,
+
+  withPostgreSQL ? stdenv.hostPlatform.isUnix && !stdenv.hostPlatform.isStatic,
 
   withAWS ?
     # Default is this way because there have been issues building this dependency
@@ -69,6 +72,7 @@ mkMesonLibrary (finalAttrs: {
     (fileset.fileFilter (file: file.hasExt "sb") ./.)
     (fileset.fileFilter (file: file.hasExt "md") ./.)
     (fileset.fileFilter (file: file.hasExt "sql") ./.)
+    (fileset.fileFilter (file: file.name == "pg-test.sh") ./.)
   ];
 
   nativeBuildInputs =
@@ -81,7 +85,8 @@ mkMesonLibrary (finalAttrs: {
   ]
   ++ lib.optional stdenv.hostPlatform.isLinux libseccomp
   ++ lib.optional stdenv.hostPlatform.isFreeBSD freebsd.libjail
-  ++ lib.optional withAWS aws-crt-cpp;
+  ++ lib.optional withAWS aws-crt-cpp
+  ++ lib.optional withPostgreSQL postgresql;
 
   propagatedBuildInputs = [
     nix-util
@@ -95,6 +100,7 @@ mkMesonLibrary (finalAttrs: {
     (lib.mesonEnable "seccomp-sandboxing" stdenv.hostPlatform.isLinux)
     (lib.mesonBool "embedded-sandbox-shell" embeddedSandboxShell)
     (lib.mesonEnable "s3-aws-auth" withAWS)
+    (lib.mesonEnable "postgresql" withPostgreSQL)
   ]
   ++ lib.optionals withSandboxShell [
     (lib.mesonOption "sandbox-shell" sandboxShell)

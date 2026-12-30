@@ -212,6 +212,43 @@
         // (lib.optionalAttrs (system == "x86_64-linux")) {
           fuzzing-engine = nixpkgsFor.${system}.native.callPackage ./tests/fuzzing-engine { };
         }
+        // lib.optionalAttrs (builtins.elem system linux64BitSystems) (
+          let
+            pkgs = nixpkgsFor.${system}.native;
+          in
+          {
+            postgresql-cli = pkgs.runCommand "postgresql-cli" {
+              nativeBuildInputs = [
+                nixComponentsFor.${system}.native.nix-cli
+                pkgs.postgresql
+              ];
+            } ''
+              export HOME="$TMPDIR/home"
+              mkdir -p "$HOME" src/libstore tests/functional
+              cp ${./src/libstore/pg-test.sh} src/libstore/pg-test.sh
+              cp ${./src/libstore/pg-001-store.sql} src/libstore/pg-001-store.sql
+              cp ${./tests/functional/postgresql-store.sh} tests/functional/postgresql-store.sh
+              bash tests/functional/postgresql-store.sh
+              touch "$out"
+            '';
+            postgresql-store = nixComponentsFor.${system}.native.nix-store.overrideAttrs (old: {
+              doCheck = true;
+              mesonFlags = old.mesonFlags ++ [ (lib.mesonBool "postgresql-tests" true) ];
+              nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.postgresql ];
+            });
+            postgresql-queries = pkgs.runCommand "postgresql-queries" {
+              nativeBuildInputs = [ pkgs.python3 pkgs.sqlc ];
+            } ''
+              cp ${./src/libstore/pg-project.py} pg-project.py
+              cp ${./src/libstore/pg-sqlc.yaml} pg-sqlc.yaml
+              cp ${./src/libstore/pg-001-store.sql} pg-001-store.sql
+              cp ${./src/libstore/pg-queries.sql} pg-queries.sql
+              python3 pg-project.py
+              diff -u ${./src/libstore/pg-queries.hh} pg-queries.hh
+              touch "$out"
+            '';
+          }
+        )
         # Add "passthru" tests
         //
           flatMapAttrs
@@ -239,6 +276,7 @@
           # Here we put attributes that map 1:1 into packages.<system>, ie
           # for which we don't apply the full build matrix such as cross or static.
           inherit (nixpkgsFor.${system}.native)
+            bazel
             changelog-d
             ;
           installerScriptForGHA = self.hydraJobs.installerScriptForGHA.${system};
