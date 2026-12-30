@@ -876,7 +876,7 @@ public:
         auto accessor = getFSAccessor(path, requireValidPath);
         if (!accessor) {
             throw InvalidPath(
-                requireValidPath ? "path '%1%' is not a valid store path" : "store path '%1%' does not exist",
+                requireValidPath ? "path '%1%' is not a valid store path"_fmt : "store path '%1%' does not exist"_fmt,
                 printStorePath(path));
         }
         return ref<SourceAccessor>{accessor};
@@ -886,7 +886,7 @@ public:
      * Add signatures to the specified store path. The signatures are
      * not verified.
      */
-    virtual void addSignatures(const StorePath & storePath, const std::set<Signature> & sigs)
+    virtual void addSignatures(const StorePath & storePath, const NamedSignatures & sigs)
     {
         unsupported("addSignatures");
     }

@@ -34,6 +34,7 @@ fuzz_dependencies = deps_private + deps_private_no_pkgconfig
 
 sources = files(
   'build-result.cc',
+  'buildenv.cc',
   'common-protocol.cc',
   'content-address.cc',
   'daemon.cc',
@@ -48,6 +49,7 @@ sources = files(
   'derived-path.cc',
   'downstream-placeholder.cc',
   'dummy-store.cc',
+  'filetransfer.cc',
   'filetransfer-request.cc',
   'filetransfer-retry.cc',
   'http-binary-cache-store.cc',
@@ -58,6 +60,7 @@ sources = files(
   'local-store.cc',
   'machines.cc',
   'main.cc',
+  'named-key.cc',
   'nar-info-disk-cache.cc',
   'nar-info.cc',
   'nix_api_store.cc',
@@ -145,6 +148,7 @@ if build_unit_tests
     benchmark_sources = files(
       'bench-main.cc',
       'derivation/parser-bench.cc',
+      'path-bench.cc',
       'ref-scan-bench.cc',
       'register-valid-paths-bench.cc',
     )

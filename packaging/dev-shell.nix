@@ -213,7 +213,10 @@ nixComponents.callPackage (
       version = lib.fileContents ../.version;
       name = finalAttrs.pname;
 
-      installFlags = "sysconfdir=$(out)/etc";
+      strictDeps = true;
+      __structuredAttrs = true;
+
+      installFlags = [ "sysconfdir=$(out)/etc" ];
       shellHook = ''
         PATH=$prefix/bin:$PATH
         unset PYTHONPATH
@@ -308,6 +311,10 @@ nixComponents.callPackage (
 
       mesonFlags = [
         (lib.mesonBool "json-schema-checks" (isActiveComponent "nix-json-schema-checks"))
+      ]
+      ++ lib.optionals (nixComponents.nix-cli.passthru.exportsPluginCApi) [
+        "-Ddefault_library=both" # Need to compile both variants of C API.
+        (lib.mesonBool "plugin-c-api" true)
       ]
       ++ map (transformFlag "libutil") (ignoreCrossFile nixComponents.nix-util.mesonFlags)
       ++ map (transformFlag "libstore") (ignoreCrossFile nixComponents.nix-store.mesonFlags)

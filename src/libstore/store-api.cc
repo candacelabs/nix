@@ -1,6 +1,6 @@
 #include "nix/store/build/worker.hh"
 #include "nix/util/logging.hh"
-#include "nix/util/signature/local-keys.hh"
+#include "nix/store/named-key.hh"
 #include "nix/util/source-accessor.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/derived-path.hh"
@@ -65,7 +65,7 @@ static std::string canonStoreDir(std::filesystem::path path)
 }
 
 StoreConfigBase::StoreDirSetting::StoreDirSetting(Config * options, FilePathType pathType)
-    : BaseSetting<std::string>(
+    : BaseSetting(
           [pathType]() -> std::string {
               auto envOverrides = getEnvOsNonEmpty(OS_STR("NIX_STORE_DIR")).or_else([] {
                   return getEnvOsNonEmpty(OS_STR("NIX_STORE"));
@@ -87,7 +87,7 @@ StoreConfigBase::StoreDirSetting::StoreDirSetting(Config * options, FilePathType
                                            })
                                            .value());
               }
-              assert(false);
+              unreachable();
           }(),
           true,
           "store",
@@ -115,7 +115,7 @@ std::string StoreConfigBase::StoreDirSetting::parse(const std::string & str) con
     case FilePathType::Native:
         return canonStoreDir(std::filesystem::path(str));
     }
-    assert(false);
+    unreachable();
 }
 
 StoreConfigBase::StoreConfigBase(const StoreReference::Params & params, FilePathType pathType)
@@ -162,11 +162,12 @@ std::filesystem::path Store::followLinksToStore(std::string_view _path) const
     const unsigned int maxFollow = 1024;
 
     while (!isInStore(path.string())) {
-        if (!std::filesystem::is_symlink(path))
+        if (!isSymlink(path))
             break;
 
         if (++followCount >= maxFollow)
-            throw Error("too many symbolic links encountered while resolving '%s'", _path);
+            throw SymlinkResolutionTooDeep(
+                std::filesystem::path(_path), "too many symbolic links encountered while resolving '%s'", _path);
 
         auto target = readLink(path);
         auto parentPath = path.parent_path();
@@ -919,6 +920,42 @@ makeCopyPathMessage(const StoreConfig & srcCfg, const StoreConfig & dstCfg, std:
         "copying path '%s' from '%s' to '%s'", storePath, srcCfg.getHumanReadableURI(), dstCfg.getHumanReadableURI());
 }
 
+/**
+ * Return the path under which the path described by `info` (obtained
+ * from `srcStore`) is to be added to `dstStore`. This differs from
+ * `info.path` only for content-addressed paths without references
+ * when the two stores have different store directories.
+ */
+static StorePath computeStorePathForDst(const Store & srcStore, const Store & dstStore, const ValidPathInfo & info)
+{
+    if (!info.ca || !info.references.empty())
+        return info.path;
+
+    auto storePathForDst =
+        dstStore.makeFixedOutputPathFromCA(info.path.name(), info.contentAddressWithReferences().value());
+
+    if (storePathForDst != info.path) {
+        /* With the same store directory, the content address must
+           produce the same path. If it doesn't, the source store's
+           metadata is corrupt (e.g. a .narinfo with a wrong 'CA'
+           field). */
+        if (dstStore.storeDir == srcStore.storeDir)
+            throw Error(
+                "path '%s' in '%s' claims to be content-addressed but isn't: its content address '%s' corresponds to path '%s'",
+                srcStore.printStorePath(info.path),
+                srcStore.config.getHumanReadableURI(),
+                renderContentAddress(info.ca),
+                dstStore.printStorePath(storePathForDst));
+        debug(
+            "replaced path '%s' to '%s' for substituter '%s'",
+            srcStore.printStorePath(info.path),
+            dstStore.printStorePath(storePathForDst),
+            dstStore.config.getHumanReadableURI());
+    }
+
+    return storePathForDst;
+}
+
 void copyStorePath(
     Store & srcStore, Store & dstStore, const StorePath & storePath, RepairFlag repair, CheckSigsFlag checkSigs)
 {
@@ -943,12 +980,9 @@ void copyStorePath(
     uint64_t total = 0;
 
     // recompute store path on the chance dstStore does it differently
-    if (info->ca && info->references.empty()) {
+    if (auto storePathForDst = computeStorePathForDst(srcStore, dstStore, *info); storePathForDst != info->path) {
         auto info2 = make_ref<ValidPathInfo>(*info);
-        info2->path =
-            dstStore.makeFixedOutputPathFromCA(info->path.name(), info->contentAddressWithReferences().value());
-        if (dstStore.storeDir == srcStore.storeDir)
-            assert(info->path == info2->path);
+        info2->path = storePathForDst;
         info = info2;
     }
 
@@ -958,8 +992,14 @@ void copyStorePath(
         info = info2;
     }
 
-    if (getEnv("_NIX_TEST_CONCURRENT_SUBSTITUTION"))
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    /* Synchronisation point for testing, see tests/functional/binary-cache.sh:
+       do not start copying until the test creates this file. */
+    if (auto p = getEnv("_NIX_TEST_COPY_STORE_PATH_WAIT_FOR")) {
+        while (!pathExists(*p)) {
+            checkInterrupt();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
 
     auto source = sinkToSource(
         [&](Sink & sink) {
@@ -995,8 +1035,12 @@ std::map<StorePath, StorePath> copyPaths(
             overloaded{
                 [&](const Realisation & realisation) {
                     experimentalFeatureSettings.require(Xp::CaDerivations);
+                    /* Just the build trace entry, not the object it maps
+                       to: that is not needed to use the entry, and would
+                       be copied without the objects it references. Pass
+                       the object's path too to copy it, or use
+                       `copyClosure`. */
                     realisations.push_back(&realisation);
-                    storePaths.insert(realisation.outPath);
                 },
                 [&](const OpaquePath & op) { storePaths.insert(op.path); },
             },
@@ -1055,28 +1099,10 @@ std::map<StorePath, StorePath> copyPaths(
 
     Store::PathsSource pathsToCopy;
 
-    auto computeStorePathForDst = [&](const ValidPathInfo & currentPathInfo) -> StorePath {
-        auto storePathForSrc = currentPathInfo.path;
-        auto storePathForDst = storePathForSrc;
-        if (currentPathInfo.ca && currentPathInfo.references.empty()) {
-            storePathForDst = dstStore.makeFixedOutputPathFromCA(
-                currentPathInfo.path.name(), currentPathInfo.contentAddressWithReferences().value());
-            if (dstStore.storeDir == srcStore.storeDir)
-                assert(storePathForDst == storePathForSrc);
-            if (storePathForDst != storePathForSrc)
-                debug(
-                    "replaced path '%s' to '%s' for substituter '%s'",
-                    srcStore.printStorePath(storePathForSrc),
-                    dstStore.printStorePath(storePathForDst),
-                    dstStore.config.getHumanReadableURI());
-        }
-        return storePathForDst;
-    };
-
     for (auto & missingPath : sortedMissing | std::views::reverse) {
         auto info = srcStore.queryPathInfo(missingPath);
 
-        auto storePathForDst = computeStorePathForDst(*info);
+        auto storePathForDst = computeStorePathForDst(srcStore, dstStore, *info);
         pathsMap.insert_or_assign(missingPath, storePathForDst);
 
         ValidPathInfo infoForDst = *info;
@@ -1136,10 +1162,12 @@ void copyClosure(
     if (&srcStore == &dstStore)
         return;
 
+    /* The closure of the store paths only: as with `copyPaths`, build
+       trace entries are copied without the objects they map to. */
     StorePathSet closure0;
-    for (auto & path : paths) {
-        closure0.insert(path.path());
-    }
+    for (auto & path : paths)
+        if (auto * op = std::get_if<OpaquePath>(&path.raw))
+            closure0.insert(op->path);
 
     StorePathSet closure1;
     srcStore.computeFSClosure(closure0, closure1, false, includeOutputs);
@@ -1267,30 +1295,29 @@ Derivation Store::readInvalidDerivation(const StorePath & drvPath)
     return readDerivationCommon(*this, drvPath, false);
 }
 
+/**
+ * Load the signers for `secret-key-files`.
+ */
+static NamedSigners loadDefaultSigners()
+{
+    std::vector<std::pair<KeyName, std::unique_ptr<crypto::Signer>>> signers;
+    for (auto & secretKeyFile : settings.secretKeyFiles.get()) {
+        auto [keyName, signer] = named_secret_key::parse(readFile(secretKeyFile));
+        signers.emplace_back(std::move(keyName), std::move(signer));
+    }
+    return NamedSigners(std::move(signers));
+}
+
 void Store::signPathInfo(ValidPathInfo & info)
 {
     // FIXME: keep secret keys in memory.
-
-    auto secretKeyFiles = settings.secretKeyFiles;
-
-    for (auto & secretKeyFile : secretKeyFiles.get()) {
-        SecretKey secretKey(readFile(secretKeyFile));
-        LocalSigner signer(std::move(secretKey));
-        info.sign(*this, signer);
-    }
+    info.sign(*this, loadDefaultSigners());
 }
 
 void Store::signRealisation(Realisation & realisation)
 {
     // FIXME: keep secret keys in memory.
-
-    auto secretKeyFiles = settings.secretKeyFiles;
-
-    for (auto & secretKeyFile : secretKeyFiles.get()) {
-        SecretKey secretKey(readFile(secretKeyFile));
-        LocalSigner signer(std::move(secretKey));
-        realisation.sign(realisation.id, signer);
-    }
+    realisation.sign(realisation.id, loadDefaultSigners());
 }
 
 const std::filesystem::path & StoreConfig::getStateDir() const

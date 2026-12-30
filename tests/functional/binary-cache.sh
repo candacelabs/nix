@@ -45,6 +45,12 @@ nix copy --to "file://$cacheDir2" "$outPath" && [[ -d "$cacheDir2" ]]
 basicDownloadTests() {
     # No uploading tests because upload with force HTTP doesn't work.
 
+    # A missing path is reported as null alongside a present one.
+    missingPath=$NIX_STORE_DIR/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-missing
+    nix path-info --json --json-format 2 --store "file://$cacheDir" "$outPath" "$missingPath" \
+        | jq -e --arg present "$(basename "$outPath")" --arg missing "$(basename "$missingPath")" \
+            '.info | has($missing) and .[$missing] == null and .[$present] != null'
+
     # By default, a binary cache doesn't support "nix-env -qas", but does
     # support installation.
     clearStore
@@ -89,10 +95,18 @@ basicDownloadTests
 # Test that multiple concurrent substitutions do only one download.
 clearStore
 nix-store --init # needed because concurrent creation of the store can give SQLite errors
-_NIX_TEST_CONCURRENT_SUBSTITUTION=1 nix-store -r "$depPath" --substituters "file://$cacheDir" --no-require-sigs -vvvv 2> "$TEST_ROOT/log1" &
+# Both processes wait for this file before they copy the path.
+copyStart="$TEST_ROOT/copy-start"
+_NIX_TEST_COPY_STORE_PATH_WAIT_FOR="$copyStart" nix-store -r "$depPath" --substituters "file://$cacheDir" --no-require-sigs -vvvv 2> "$TEST_ROOT/log1" &
 pid1="$!"
-_NIX_TEST_CONCURRENT_SUBSTITUTION=1 nix-store -r "$depPath" --substituters "file://$cacheDir" --no-require-sigs -vvvv 2> "$TEST_ROOT/log2" &
+_NIX_TEST_COPY_STORE_PATH_WAIT_FOR="$copyStart" nix-store -r "$depPath" --substituters "file://$cacheDir" --no-require-sigs -vvvv 2> "$TEST_ROOT/log2" &
 pid2="$!"
+# Let them go on once both have found the path missing.
+until grepQuiet "copying path " "$TEST_ROOT/log1" && grepQuiet "copying path " "$TEST_ROOT/log2"; do
+    kill -0 "$pid1" "$pid2"
+    sleep 0.1
+done
+touch "$copyStart"
 wait "$pid1"
 wait "$pid2"
 [[ $(cat "$TEST_ROOT/log1" "$TEST_ROOT/log2" | grep -c "copying path ") -eq 2 ]]
@@ -234,6 +248,48 @@ clearCacheCache
 # If we provide a bad and a good binary cache, it should succeed.
 
 nix-store -r "$outPath" --substituters "file://$cacheDir2 file://$cacheDir" --trusted-public-keys "$publicKey"
+
+
+# Duplicate signatures under one key name.
+sigCount() {
+    nix path-info --store "$1" --json --json-format 2 "$outPath" | jq ".info.[].signatures | length"
+}
+
+# The same `Sig:` line repeated is just one signature, and not worth
+# warning about.
+cacheDir3=$TEST_ROOT/binary-cache-3
+rm -rf "$cacheDir3"
+cp -r "$cacheDir" "$cacheDir3"
+for i in "$cacheDir3"/*.narinfo; do
+    sigs=$(grep "^Sig:" "$i")
+    echo "$sigs" >> "$i"
+done
+
+clearStore
+clearCacheCache
+
+expectStderr 0 nix-store -r "$outPath" --substituters "file://$cacheDir3" --trusted-public-keys "$publicKey" \
+    | grepQuietInverse "multiple different signatures"
+[[ $(sigCount "file://$cacheDir3") == 1 ]]
+
+# A different signature under the same key name is kept alongside the
+# first, with a warning. Either key, being the one trusted under that
+# name, then accepts the path.
+# (Signing writes to the cache, so it must not be forced to use HTTP.)
+cacheDir4=$TEST_ROOT/binary-cache-4
+rm -rf "$cacheDir4"
+cp -r "$cacheDir" "$cacheDir4"
+
+_NIX_FORCE_HTTP='' expectStderr 0 nix store sign -r --store "file://$cacheDir4" --key-file "$TEST_ROOT/sk2" "$outPath" \
+    | grepQuiet "multiple different signatures with key name 'test.nixos.org-1'"
+[[ $(sigCount "file://$cacheDir4") == 2 ]]
+
+for key in "$publicKey" "$badKey"; do
+    clearStore
+    clearCacheCache
+    expectStderr 0 nix-store -r "$outPath" --substituters "file://$cacheDir4" --trusted-public-keys "$key" \
+        | grepQuiet "multiple different signatures with key name 'test.nixos.org-1'"
+done
 
 
 unset _NIX_FORCE_HTTP

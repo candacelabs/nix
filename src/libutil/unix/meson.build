@@ -69,6 +69,8 @@ configdata_unix.set(
   description : 'Optionally used for optimised file copying',
 )
 
+subdir('libexec')
+
 config_unix_priv_h = configure_file(
   configuration : configdata_unix,
   output : 'util-unix-config-private.hh',
@@ -81,7 +83,6 @@ sources += files(
   'file-descriptor.cc',
   'file-system-at.cc',
   'file-system.cc',
-  'muxable-pipe.cc',
   'processes.cc',
   'signals.cc',
   'users.cc',

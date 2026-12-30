@@ -100,7 +100,7 @@ void WorkerProto::Serialise<BuildMode>::write(
         conn.to << uint8_t{2};
         break;
     default:
-        assert(false);
+        unreachable();
     };
 }
 
@@ -140,7 +140,7 @@ void WorkerProto::Serialise<GCAction>::write(
         conn.to << unsigned{3};
         break;
     default:
-        assert(false);
+        unreachable();
     }
 }
 
@@ -174,7 +174,7 @@ void WorkerProto::Serialise<std::optional<TrustedFlag>>::write(
             conn.to << uint8_t{2};
             break;
         default:
-            assert(false);
+            unreachable();
         };
     }
 }
@@ -311,11 +311,11 @@ BuildResult WorkerProto::Serialise<BuildResult>::read(const StoreDirConfig & sto
     conn.from >> errorMsg;
 
     if (conn.version >= WorkerProto::Version{.number = {1, 29}}) {
-        conn.from >> res.timesBuilt >> isNonDeterministic >> res.startTime >> res.stopTime;
+        conn.from >> res.timings.timesBuilt >> isNonDeterministic >> res.timings.startTime >> res.timings.stopTime;
     }
     if (conn.version >= WorkerProto::Version{.number = {1, 37}}) {
-        res.cpuUser = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
-        res.cpuSystem = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
+        res.timings.cpuUser = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
+        res.timings.cpuSystem = WorkerProto::Serialise<std::optional<std::chrono::microseconds>>::read(store, conn);
     }
 
     if (conn.version.features.contains(WorkerProto::featureRealisationWithPath)) {
@@ -362,11 +362,11 @@ void WorkerProto::Serialise<BuildResult>::write(
     auto common = [&](std::string_view errorMsg, bool isNonDeterministic, const auto & builtOutputs) {
         conn.to << errorMsg;
         if (conn.version >= WorkerProto::Version{.number = {1, 29}}) {
-            conn.to << res.timesBuilt << isNonDeterministic << res.startTime << res.stopTime;
+            conn.to << res.timings.timesBuilt << isNonDeterministic << res.timings.startTime << res.timings.stopTime;
         }
         if (conn.version >= WorkerProto::Version{.number = {1, 37}}) {
-            WorkerProto::write(store, conn, res.cpuUser);
-            WorkerProto::write(store, conn, res.cpuSystem);
+            WorkerProto::write(store, conn, res.timings.cpuUser);
+            WorkerProto::write(store, conn, res.timings.cpuSystem);
         }
 
         if (conn.version.features.contains(WorkerProto::featureRealisationWithPath)) {
@@ -429,7 +429,7 @@ UnkeyedValidPathInfo WorkerProto::Serialise<UnkeyedValidPathInfo>::read(const St
     conn.from >> info.registrationTime >> info.narSize;
     if (conn.version >= WorkerProto::Version{.number = {1, 16}}) {
         conn.from >> info.ultimate;
-        info.sigs = WorkerProto::Serialise<std::set<Signature>>::read(store, conn);
+        info.sigs = WorkerProto::Serialise<NamedSignatures>::read(store, conn);
         info.ca = ContentAddress::parseOpt(readString(conn.from));
     }
     return info;
@@ -490,7 +490,7 @@ UnkeyedRealisation WorkerProto::Serialise<UnkeyedRealisation>::read(const StoreD
     }
 
     auto outPath = WorkerProto::Serialise<StorePath>::read(store, conn);
-    auto signatures = WorkerProto::Serialise<std::set<Signature>>::read(store, conn);
+    auto signatures = WorkerProto::Serialise<NamedSignatures>::read(store, conn);
 
     return UnkeyedRealisation{
         .outPath = std::move(outPath),

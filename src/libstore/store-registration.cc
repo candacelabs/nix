@@ -6,6 +6,7 @@
 #include "nix/util/environment-variables.hh"
 #include "nix/util/thread-pool.hh"
 #include "nix/util/system-error.hh"
+#include "nix/util/logging.hh"
 
 #include <filesystem>
 
@@ -113,7 +114,7 @@ ref<StoreConfig> resolveStoreConfig(StoreReference && storeURI)
     return storeConfig;
 }
 
-std::list<ref<Store>> getDefaultSubstituters()
+const std::list<ref<Store>> & getDefaultSubstituters()
 {
     static auto stores([]() {
         std::set<StoreReference> done;

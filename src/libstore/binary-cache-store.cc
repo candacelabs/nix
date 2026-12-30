@@ -13,6 +13,7 @@
 #include "nix/util/signals.hh"
 #include "nix/util/archive.hh"
 #include "nix/util/util.hh"
+#include "nix/util/logging.hh"
 
 #include <chrono>
 #include <future>
@@ -34,16 +35,25 @@ void NoSuchBinaryCacheFile::anchor() {}
 BinaryCacheStore::BinaryCacheStore(Config & config)
     : config{config}
 {
+    std::vector<std::pair<KeyName, std::unique_ptr<crypto::Signer>>> localSigners;
+
+    auto addLocalSigner = [&](const auto & secretKeyFile) {
+        auto [keyName, signer] = named_secret_key::parse(readFile(secretKeyFile));
+        localSigners.emplace_back(std::move(keyName), std::move(signer));
+    };
+
     if (auto & skf = config.secretKeyFile.get())
-        signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(*skf)}));
+        addLocalSigner(*skf);
 
     if (config.secretKeyFiles != "") {
         std::stringstream ss(config.secretKeyFiles);
         std::string keyPath;
         while (std::getline(ss, keyPath, ',')) {
-            signers.push_back(std::make_unique<LocalSigner>(SecretKey{readFile(keyPath)}));
+            addLocalSigner(keyPath);
         }
     }
+
+    signers = NamedSigners(std::move(localSigners));
 
     StringSink sink;
     sink << narVersionMagic1;
@@ -241,16 +251,17 @@ ref<NarInfo> BinaryCacheStore::uploadData(Source & narSource, RepairFlag repair,
             for (auto & [s1, _type] : narAccessor->readDirectory(buildIdDir)) {
                 auto dir = buildIdDir / s1;
 
-                if (narAccessor->lstat(dir).type != SourceAccessor::tDirectory || !std::regex_match(s1, regex1))
+                if (narAccessor->lstat(dir).type != SourceAccessor::tDirectory || !std::regex_match(s1.str(), regex1))
                     continue;
 
                 for (auto & [s2, _type] : narAccessor->readDirectory(dir)) {
                     auto debugPath = dir / s2;
 
-                    if (narAccessor->lstat(debugPath).type != SourceAccessor::tRegular || !std::regex_match(s2, regex2))
+                    if (narAccessor->lstat(debugPath).type != SourceAccessor::tRegular
+                        || !std::regex_match(s2.str(), regex2))
                         continue;
 
-                    auto buildId = s1 + s2;
+                    auto buildId = s1.str() + s2.str();
 
                     std::string key = "debuginfo/" + buildId;
                     std::string target = "../" + narInfo->url;
@@ -704,7 +715,7 @@ std::shared_ptr<SourceAccessor> BinaryCacheStore::getFSAccessor(const StorePath 
     return getRemoteFSAccessor(requireValidPath)->accessObject(storePath);
 }
 
-void BinaryCacheStore::addSignatures(const StorePath & storePath, const std::set<Signature> & sigs)
+void BinaryCacheStore::addSignatures(const StorePath & storePath, const NamedSignatures & sigs)
 {
     /* Note: this is inherently racy since there is no locking on
        binary caches. In particular, with S3 this unreliable, even
@@ -713,7 +724,7 @@ void BinaryCacheStore::addSignatures(const StorePath & storePath, const std::set
 
     auto narInfo = make_ref<NarInfo>((NarInfo &) *queryPathInfo(storePath));
 
-    narInfo->sigs.insert(sigs.begin(), sigs.end());
+    narInfo->sigs.insert(sigs);
 
     writeNarInfo(narInfo);
 }

@@ -30,6 +30,18 @@ nix store verify -r "$outPath" --sigs-needed 2 --trusted-public-keys "$pk1 $pk2"
 
 nix store verify --all --sigs-needed 2 --trusted-public-keys "$pk1 $pk2"
 
+# A key of an unsupported type (e.g. not 32 bytes long) should be
+# ignored with a warning rather than causing an error.
+unknownKey="cache3.example.org:$(head -c 64 /dev/zero | base64 -w0)"
+nix store verify -r "$outPath" --no-trust --trusted-public-keys "$unknownKey" 2>&1 \
+    | grepQuiet "ignoring unsupported or invalid trusted public key 'cache3.example.org'"
+nix store verify -r "$outPath" --sigs-needed 2 --trusted-public-keys "$pk1 $unknownKey $pk2"
+expect 2 nix store verify -r "$outPath" --sigs-needed 1 --trusted-public-keys "$unknownKey"
+echo "cache3.example.org:$(head -c 128 /dev/zero | base64 -w0)" > "$TEST_ROOT/sk-unknown"
+nix store verify -r "$outPath" --no-trust --secret-key-files "$TEST_ROOT/sk-unknown" 2>&1 \
+    | grepQuiet "ignoring unsupported or invalid secret key file '$TEST_ROOT/sk-unknown'"
+nix store verify -r "$outPath" --sigs-needed 1 --trusted-public-keys "$pk1" --secret-key-files "$TEST_ROOT/sk-unknown"
+
 # Build something unsigned.
 outPath2=$(nix-build simple.nix --no-out-link)
 
@@ -117,3 +129,36 @@ for file in "$TEST_ROOT/storemultisig/"*.narinfo; do
         exit 1
     fi
 done
+
+# Test warnings about different keys and signatures sharing a key name.
+# `sk3` has the same name as `sk1`, but is a different key.
+nix-store --generate-binary-cache-key cache1.example.org "$TEST_ROOT"/sk3 "$TEST_ROOT"/pk3
+pk3=$(cat "$TEST_ROOT"/pk3)
+
+# Different public keys with the same name: the first one wins, with a warning.
+expectStderr 0 nix store verify -r "$outPath" --sigs-needed 1 --trusted-public-keys "$pk1 $pk3" \
+    | grepQuiet "ignoring public key named 'cache1.example.org'"
+expectStderr 2 nix store verify -r "$outPath" --sigs-needed 1 --trusted-public-keys "$pk3 $pk1" \
+    | grepQuiet "ignoring public key named 'cache1.example.org'"
+
+# The same public key listed twice is not worth warning about.
+expectStderr 0 nix store verify -r "$outPath" --sigs-needed 1 --trusted-public-keys "$pk1 $pk1" \
+    | grepQuietInverse "ignoring public key"
+
+# Different signing keys with the same name: both sign, with a warning.
+expectStderr 0 nix copy --to "file://$TEST_ROOT/storedupname?secret-keys=$TEST_ROOT/sk1,$TEST_ROOT/sk3" "$outPath2" \
+    | grepQuiet "multiple different signing keys are named 'cache1.example.org'"
+
+# The same signing key listed twice is not worth warning about. Nor is
+# the identical signature it makes again, which `$outPath2` already has.
+expectStderr 0 nix copy --to "file://$TEST_ROOT/storesamekey?secret-keys=$TEST_ROOT/sk1,$TEST_ROOT/sk1" "$outPath2" \
+    | grepQuietInverse -E "signing keys are named|multiple different signatures"
+
+# Different signatures with the same key name on one path: kept, with a warning.
+# (This is last, since every later read of `$outPath2` would warn too.)
+# The warning comes from the store adding the signature, which may be an
+# older daemon.
+if isDaemonNewer "2.37.0pre"; then
+    expectStderr 0 nix store sign --key-file "$TEST_ROOT"/sk3 "$outPath2" \
+        | grepQuiet "multiple different signatures with key name 'cache1.example.org'"
+fi

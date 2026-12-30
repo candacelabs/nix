@@ -12,6 +12,7 @@
 #include "nix/util/processes.hh"
 #include "nix/util/source-accessor.hh"
 #include "nix/util/topo-sort.hh"
+#include "nix/util/logging.hh"
 
 namespace nix {
 
@@ -22,8 +23,9 @@ class NotDeterministic final : public CloneableError<NotDeterministic, BuildErro
     void anchor() override;
 
 public:
-    NotDeterministic(auto &&... args)
-        : CloneableError(BuildResult::Failure::NotDeterministic, args...)
+    template<typename... Args>
+    NotDeterministic(FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(BuildResult::Failure::NotDeterministic, fs, args...)
     {
         isNonDeterministic = true;
     }
@@ -410,7 +412,7 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                     return git::dumpHash(outputHash.hashAlgo, {makeFSSourceAccessor(actualPath), CanonPath::root}).hash;
                 }
                 }
-                assert(false);
+                unreachable();
             }();
 
             auto newInfo0 = ValidPathInfo::makeFromCA(
@@ -498,7 +500,7 @@ SingleDrvOutputs DerivationBuilderImpl::registerOutputs(LocalStore & localStore)
                 [&](const DerivationOutput::Deferred &) -> ValidPathInfo {
                     // No derivation should reach that point without having been
                     // rewritten first
-                    assert(false);
+                    unreachable();
                 },
 
                 [&](const DerivationOutput::Impure & doi) {

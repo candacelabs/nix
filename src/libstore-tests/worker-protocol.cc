@@ -255,8 +255,10 @@ VERSIONED_CHARACTERIZATION_TEST(
     (UnkeyedRealisation{
         .outPath = StorePath{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"},
         .signatures =
-            {Signature{.keyName = "asdf", .sig = std::string(64, '\0')},
-             Signature{.keyName = "qwer", .sig = std::string(64, '\0')}},
+            {
+                {"asdf", crypto::Signature::fromEd25519(std::string(64, '\0'))},
+                {"qwer", crypto::Signature::fromEd25519(std::string(64, '\0'))},
+            },
     }))
 
 VERSIONED_CHARACTERIZATION_TEST(
@@ -275,8 +277,10 @@ VERSIONED_CHARACTERIZATION_TEST(
         UnkeyedRealisation{
             .outPath = StorePath{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo"},
             .signatures =
-                {Signature{.keyName = "asdf", .sig = std::string(64, '\0')},
-                 Signature{.keyName = "qwer", .sig = std::string(64, '\0')}},
+                {
+                    {"asdf", crypto::Signature::fromEd25519(std::string(64, '\0'))},
+                    {"qwer", crypto::Signature::fromEd25519(std::string(64, '\0'))},
+                },
         },
         {
             .drvPath = StorePath{"g1w7hy3qg1w7hy3qg1w7hy3qg1w7hy3q-foo.drv"},
@@ -385,9 +389,11 @@ VERSIONED_READ_CHARACTERIZATION_TEST(
                     .msg = HintFmt("no idea why"),
                     .isNonDeterministic = true,
                 }}},
-                .timesBuilt = 3,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 3,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
             BuildResult{
                 .inner{BuildResult::Success{
@@ -408,9 +414,11 @@ VERSIONED_READ_CHARACTERIZATION_TEST(
                             },
                         },
                 }},
-                .timesBuilt = 1,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 1,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
         };
         t;
@@ -441,9 +449,11 @@ VERSIONED_READ_CHARACTERIZATION_TEST(
                     .msg = HintFmt("no idea why"),
                     .isNonDeterministic = true,
                 }}},
-                .timesBuilt = 3,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 3,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
             BuildResult{
                 .inner{BuildResult::Success{
@@ -464,11 +474,13 @@ VERSIONED_READ_CHARACTERIZATION_TEST(
                             },
                         },
                 }},
-                .timesBuilt = 1,
-                .startTime = 30,
-                .stopTime = 50,
-                .cpuUser = std::chrono::microseconds(500s),
-                .cpuSystem = std::chrono::microseconds(604s),
+                .timings{
+                    .timesBuilt = 1,
+                    .startTime = 30,
+                    .stopTime = 50,
+                    .cpuUser = std::chrono::microseconds(500s),
+                    .cpuSystem = std::chrono::microseconds(604s),
+                },
             },
         };
         t;
@@ -499,9 +511,11 @@ VERSIONED_CHARACTERIZATION_TEST(
                     .msg = HintFmt("no idea why"),
                     .isNonDeterministic = true,
                 }}},
-                .timesBuilt = 3,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 3,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
             BuildResult{
                 .inner{BuildResult::Success{
@@ -522,11 +536,13 @@ VERSIONED_CHARACTERIZATION_TEST(
                             },
                         },
                 }},
-                .timesBuilt = 1,
-                .startTime = 30,
-                .stopTime = 50,
-                .cpuUser = std::chrono::microseconds(500s),
-                .cpuSystem = std::chrono::microseconds(604s),
+                .timings{
+                    .timesBuilt = 1,
+                    .startTime = 30,
+                    .stopTime = 50,
+                    .cpuUser = std::chrono::microseconds(500s),
+                    .cpuSystem = std::chrono::microseconds(604s),
+                },
             },
         };
         t;
@@ -563,9 +579,11 @@ VERSIONED_CHARACTERIZATION_TEST(
                         .msg = HintFmt("no idea why"),
                         .isNonDeterministic = true,
                     }}},
-                    .timesBuilt = 3,
-                    .startTime = 30,
-                    .stopTime = 50,
+                    .timings{
+                        .timesBuilt = 3,
+                        .startTime = 30,
+                        .stopTime = 50,
+                    },
                 },
                 /* .path = */
                 DerivedPath::Built{
@@ -729,8 +747,8 @@ VERSIONED_CHARACTERIZATION_TEST(
             info.narSize = 34878;
             info.sigs =
                 {
-                    Signature{.keyName = "fake-sig-1", .sig = std::string(64, '\0')},
-                    Signature{.keyName = "fake-sig-2", .sig = std::string(64, '\0')},
+                    {"fake-sig-1", crypto::Signature::fromEd25519(std::string(64, '\0'))},
+                    {"fake-sig-2", crypto::Signature::fromEd25519(std::string(64, '\0'))},
                 },
             info;
         }),
@@ -1063,9 +1081,11 @@ VERSIONED_CHARACTERIZATION_TEST(
                     .msg = HintFmt("no idea why"),
                     .isNonDeterministic = true,
                 }}},
-                .timesBuilt = 3,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 3,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
             BuildResult{
                 .inner{BuildResult::Success{
@@ -1086,9 +1106,11 @@ VERSIONED_CHARACTERIZATION_TEST(
                             },
                         },
                 }},
-                .timesBuilt = 1,
-                .startTime = 30,
-                .stopTime = 50,
+                .timings{
+                    .timesBuilt = 1,
+                    .startTime = 30,
+                    .stopTime = 50,
+                },
             },
         };
         t;

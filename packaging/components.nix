@@ -127,25 +127,6 @@ let
     # `mesonBuildType` defaults to `plain` if not specified. We want our Nix-built binaries to be optimized by default.
     # More on build types here: https://mesonbuild.com/Builtin-options.html#details-for-buildtype.
     mesonBuildType = "release";
-    # NOTE:
-    # Users who are debugging Nix builds are expected to set the environment variable `mesonBuildType`, per the
-    # guidance in https://github.com/NixOS/nix/blob/8a3fc27f1b63a08ac983ee46435a56cf49ebaf4a/doc/manual/source/development/debugging.md?plain=1#L10.
-    # For this reason, we don't want to refer to `finalAttrs.mesonBuildType` here, but rather use the environment variable.
-    preConfigure =
-      prevAttrs.preConfigure or ""
-      +
-        lib.optionalString
-          (
-            !(stdenv.hostPlatform.isWindows || stdenv.hostPlatform.isCygwin)
-            # build failure
-            && !stdenv.hostPlatform.isStatic
-          )
-          ''
-            case "$mesonBuildType" in
-            release|minsize) appendToVar mesonFlags "-Db_lto=true"  ;;
-            *)               appendToVar mesonFlags "-Db_lto=false" ;;
-            esac
-          '';
     nativeBuildInputs = [
       meson
       ninja
@@ -163,36 +144,61 @@ let
     ];
   };
 
-  mesonBuildLayer = finalAttrs: prevAttrs: rec {
+  mesonBuildLayer = finalAttrs: prevAttrs: {
     nativeBuildInputs = prevAttrs.nativeBuildInputs or [ ] ++ [
       pkg-config
     ];
-    separateDebugInfo = !stdenv.hostPlatform.isStatic;
-    # needed by separateDebugInfo
+    # Needs `__structuredAttrs`, which `nixDefaultsLayer` enables.
     # SEE: https://github.com/NixOS/nixpkgs/pull/394674/commits/a4d355342976e9e9823fb94f133bc43ebec9da5b
-    __structuredAttrs = separateDebugInfo;
+    separateDebugInfo = !stdenv.hostPlatform.isStatic;
   };
 
+  buildBothLibraries = !stdenv.hostPlatform.isWindows && !stdenv.hostPlatform.isStatic;
+
   mesonLibraryLayer = finalAttrs: prevAttrs: {
-    preConfigure =
-      let
-        interpositionFlags = [
-          "-fno-semantic-interposition"
-          "-Wl,-Bsymbolic-functions"
-        ];
-      in
-      # NOTE: By default GCC disables interprocedular optimizations (in particular inlining) for
-      # position-independent code and thus shared libraries.
-      # Since LD_PRELOAD tricks aren't worth losing out on optimizations, we disable it for good.
-      # This is not the case for Clang, where inlining is done by default even without -fno-semantic-interposition.
-      # https://reviews.llvm.org/D102453
-      # https://fedoraproject.org/wiki/Changes/PythonNoSemanticInterpositionSpeedup
-      prevAttrs.preConfigure or ""
-      + lib.optionalString stdenv.cc.isGNU ''
-        export CFLAGS="''${CFLAGS:-} ${toString interpositionFlags}"
-        export CXXFLAGS="''${CXXFLAGS:-} ${toString interpositionFlags}"
+    mesonFlags =
+      prevAttrs.mesonFlags or [ ] ++ lib.optional buildBothLibraries "-Ddefault_library=both";
+
+    # HACK: We want to link the nix-cli against static libraries, but pkg-config
+    # isn't expressive enough with its --static flag which applies to the whole closure.
+    # What we do is just build with default_library=both and massage the .pc files
+    # to allow linking static versions into executables / shared objects without passing
+    # in --static (which would be the wrong thing - we want to link our internal library
+    # closure statically with everything else being linked dynamically).
+    # Everything would be so much easier if we didn't have componentized builds...
+
+    postFixup =
+      prevAttrs.postFixup or ""
+      + lib.optionalString buildBothLibraries ''
+        mkdir -p $static/lib/pkgconfig
+        cp -v $dev/lib/pkgconfig/*.pc $static/lib/pkgconfig/
+        mv -v $out/lib/lib*.a $static/lib/
+
+        for pc in $static/lib/pkgconfig/*.pc; do
+          substituteInPlace "$pc" --replace-fail "prefix=$out" "prefix=$static"
+          awk '
+            /^(Requires|Libs)(\.private)?:/ {
+              key = $1; sub(/:$/, "", key); sub(/\.private$/, "", key)
+              val = $0; sub(/^[^:]*:[ \t]*/, "", val)
+              sep = (key == "Requires") ? ", " : " "
+              acc[key] = (key in acc) ? acc[key] sep val : val
+              next
+            }
+            { print }
+            END {
+              if ("Requires" in acc) print "Requires: " acc["Requires"]
+              if ("Libs" in acc)     print "Libs: " acc["Libs"]
+            }
+          ' "$pc" > "$pc.tmp" && mv "$pc.tmp" "$pc"
+        done
       '';
-    outputs = prevAttrs.outputs or [ "out" ] ++ [ "dev" ];
+
+    outputs =
+      prevAttrs.outputs or [ "out" ]
+      ++ [ "dev" ]
+      # For the .pc file for the static library + the library itself. Only
+      # useful for development and projects linking statically with nix.
+      ++ lib.optional buildBothLibraries "static";
   };
 
   fixupStaticLayer = finalAttrs: prevAttrs: {
@@ -265,6 +271,7 @@ let
 
   nixDefaultsLayer = finalAttrs: prevAttrs: {
     strictDeps = prevAttrs.strictDeps or true;
+    __structuredAttrs = prevAttrs.__structuredAttrs or true;
     enableParallelBuilding = true;
     pos = builtins.unsafeGetAttrPos "pname" prevAttrs;
     meta = prevAttrs.meta or { } // {
@@ -346,11 +353,6 @@ in
   withUnityBuild = true;
 
   /**
-    Whether to embed the public C API into nix-cli so plugins can resolve those symbols from the executable.
-  */
-  withPluginCAPI = !(stdenv.hostPlatform.isWindows || stdenv.hostPlatform.isStatic);
-
-  /**
     A user-provided extension function to apply to each component derivation.
   */
   mesonComponentOverrides = finalAttrs: prevAttrs: { };
@@ -411,6 +413,8 @@ in
               pkgs.buildPackages.stdenvNoCC.mkDerivation {
                 name = "${finalScope.src.name or "nix-source"}-patched";
                 inherit (finalScope) src patches;
+                strictDeps = true;
+                __structuredAttrs = true;
               }
             );
         resolvePath = p: finalScope.patchedSrc + "/${resolveRelPath p}";

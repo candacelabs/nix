@@ -251,7 +251,6 @@ struct FileTransferRequest
     std::string expectedETag;
     HttpMethod method = HttpMethod::Get;
     ActivityId parentAct;
-    bool decompress = true;
 
     /**
      * Per-request retry overrides. When set, these take precedence over the
@@ -499,7 +498,11 @@ public:
     std::optional<std::string> response;
 
     template<typename... Args>
-    FileTransferError(FileTransfer::Error error, std::optional<std::string> response, Args &&... args);
+    FileTransferError(
+        FileTransfer::Error error,
+        std::optional<std::string> response,
+        FormatString<sizeof...(Args)> fs,
+        const Args &... args);
 };
 
 } // namespace nix

@@ -118,6 +118,17 @@ endif
 # Darwin ld doesn't like "X.Y.ZpreABCD+W"
 nix_soversion = meson.project_version().split('+')[0].split('pre')[0]
 
+# Hide some symbols we don't want to export. Consumers will get their
+# own copy and its ok. Technically breaks ODR but it's ok for us.
+add_project_arguments('-fvisibility-inlines-hidden', language : 'cpp')
+# Don't go through the PLT and avoid interposition for our functions.
+# https://reviews.llvm.org/D102453
+# https://fedoraproject.org/wiki/Changes/PythonNoSemanticInterpositionSpeedup
+if cxx.has_define('__ELF__')
+  add_project_link_arguments('-Wl,-Bsymbolic-functions', language : 'cpp')
+  add_project_arguments('-fno-semantic-interposition', language : 'cpp')
+endif
+
 subdir('assert-fail')
 subdir('asan-options')
 if not meson.is_subproject()

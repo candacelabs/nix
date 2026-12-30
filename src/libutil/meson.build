@@ -1,5 +1,6 @@
 project(
   'nix-util',
+  'c',
   'cpp',
   version : files('.version'),
   default_options : [
@@ -84,6 +85,11 @@ blake3 = dependency(
 )
 deps_private += blake3
 
+# Boost.URL before 1.90 has bugs resolving relative URLs (see
+# https://github.com/boostorg/url/issues/919 and
+# https://github.com/boostorg/url/issues/920) that `parseURLRelative`
+# relies on being fixed, and 1.90 through 1.92 have other Boost.URL
+# bugs, such as a regression in 1.91.
 boost = dependency(
   'boost',
   modules : [
@@ -93,7 +99,7 @@ boost = dependency(
     'url',
   ],
   include_type : 'system',
-  version : '>=1.87.0',
+  version : '>=1.93.0',
 )
 # boost is a public dependency, but not a pkg-config dependency unfortunately.
 deps_public_no_pkgconfig += boost
@@ -111,9 +117,6 @@ if get_option('default_library') == 'static'
   # Workaround until https://github.com/libarchive/libarchive/issues/1446 is fixed
   add_project_arguments('-lz', language : 'cpp')
 endif
-
-sodium = dependency('libsodium', 'sodium')
-deps_private += sodium
 
 brotli = [
   dependency('libbrotlicommon'),
@@ -165,6 +168,7 @@ sources = [ config_priv_h ] + files(
   'archive.cc',
   'args.cc',
   'base-n.cc',
+  'signals.cc',
   'base-nix-32.cc',
   'bump-memory-resource.cc',
   'caching-source-accessor.cc',
@@ -176,6 +180,7 @@ sources = [ config_priv_h ] + files(
   'compute-levels.cc',
   'config-global.cc',
   'configuration.cc',
+  'crypto.cc',
   'current-process.cc',
   'english.cc',
   'environment-variables.cc',
@@ -187,6 +192,7 @@ sources = [ config_priv_h ] + files(
   'file-content-address.cc',
   'file-descriptor.cc',
   'file-system.cc',
+  'filename.cc',
   'fs-sink.cc',
   'git.cc',
   'hash.cc',
@@ -208,8 +214,6 @@ sources = [ config_priv_h ] + files(
   'processes.cc',
   'register-library-versions.cc',
   'serialise.cc',
-  'signature/local-keys.cc',
-  'signature/signer.cc',
   'source-accessor.cc',
   'source-path.cc',
   'strings.cc',
@@ -252,6 +256,8 @@ if host_machine.system() == 'windows'
 else
   subdir('unix')
 endif
+
+subdir('async')
 
 subdir('nix-meson-build-support/export-all-symbols')
 subdir('nix-meson-build-support/windows-version')

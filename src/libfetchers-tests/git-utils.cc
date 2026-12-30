@@ -5,10 +5,13 @@
 #include "nix/util/serialise.hh"
 #include "nix/util/git.hh"
 #include "nix/util/finally.hh"
+#include "nix/util/deleter.hh"
 
 #include <span>
 #include <tuple>
 #include <array>
+#include <memory>
+#include <vector>
 
 #include <git2/global.h>
 #include <git2/repository.h>
@@ -17,6 +20,7 @@
 #include <git2/object.h>
 #include <git2/tag.h>
 #include <git2/blob.h>
+#include <git2/sys/commit.h>
 #include <git2/tree.h>
 #include <git2/version.h>
 
@@ -38,7 +42,8 @@ public:
     void SetUp() override
     {
         tmpDir = createTempDir() / "test-git-repo";
-        GitRepo::openRepo(tmpDir, {.create = true, .bare = true});
+        /* TODO: Parametrise the set by the object format. */
+        GitRepo::openRepo(tmpDir, {.createWithAlgo = GitObjectFormat::SHA1, .bare = true});
         delTmpDir = AutoDelete(tmpDir, true);
     }
 
@@ -49,12 +54,13 @@ public:
 
     ref<GitRepo> openRepo()
     {
-        return GitRepo::openRepo(tmpDir, {.create = false, .bare = true});
+        return GitRepo::openRepo(tmpDir, {.createWithAlgo = std::nullopt, .bare = true});
     }
 
     ref<GitRepoPool> openWriterPool()
     {
-        return GitRepoPool::create(tmpDir, {.create = true, .bare = true});
+        /* Why do we duplicate this here at all? */
+        return GitRepoPool::create(tmpDir, {.createWithAlgo = GitObjectFormat::SHA1, .bare = true});
     }
 
     std::string getRepoName() const
@@ -100,25 +106,25 @@ TEST_F(GitUtilsTest, sink_basic)
     // links directory
     auto links = [&] {
         auto linksDir = pool->makeDirectorySink();
-        linksDir->insertChild("foo", linksFoo);
+        linksDir->insertChild("foo"_filename, linksFoo);
         return merkle::TreeEntry{merkle::Mode::Directory, std::move(*linksDir).finalize()};
     }();
 
     // foo-1.1 directory (contains hello, bye, bye-link, empty, links)
     auto foo = [&] {
         auto fooDir = pool->makeDirectorySink();
-        fooDir->insertChild("hello", hello);
-        fooDir->insertChild("bye", bye);
-        fooDir->insertChild("bye-link", byeLink);
-        fooDir->insertChild("empty", empty);
-        fooDir->insertChild("links", links);
+        fooDir->insertChild("hello"_filename, hello);
+        fooDir->insertChild("bye"_filename, bye);
+        fooDir->insertChild("bye-link"_filename, byeLink);
+        fooDir->insertChild("empty"_filename, empty);
+        fooDir->insertChild("links"_filename, links);
         return merkle::TreeEntry{merkle::Mode::Directory, std::move(*fooDir).finalize()};
     }();
 
     // root directory (contains foo-1.1)
     auto rootHash = [&] {
         auto rootDir = pool->makeDirectorySink();
-        rootDir->insertChild("foo-1.1", foo);
+        rootDir->insertChild("foo-1.1"_filename, foo);
         return std::move(*rootDir).finalize();
     }();
 
@@ -196,6 +202,56 @@ TEST_F(GitUtilsTest, peel_reference)
     git_repository_free(rawRepo);
 }
 
+TEST_F(GitUtilsTest, getRevCount_merge)
+{
+    std::unique_ptr<git_repository, Deleter<git_repository_free>> rawRepo;
+    ASSERT_EQ(git_repository_open(Setter(rawRepo), tmpDir.string().c_str()), 0);
+
+    std::unique_ptr<git_treebuilder, Deleter<git_treebuilder_free>> builder;
+    ASSERT_EQ(git_treebuilder_new(Setter(builder), rawRepo.get(), nullptr), 0);
+
+    git_oid tree;
+    ASSERT_EQ(git_treebuilder_write(&tree, builder.get()), 0);
+
+    std::unique_ptr<git_signature, Deleter<git_signature_free>> sig;
+    ASSERT_EQ(git_signature_new(Setter(sig), "nix", "nix@example.com", /*time=*/0, /*offset=*/0), 0);
+
+    auto commit = [&](git_oid & oid, const char * message, std::vector<const git_oid *> parents) {
+        ASSERT_EQ(
+            git_commit_create_from_ids(
+                &oid,
+                rawRepo.get(),
+                /*update_ref=*/nullptr,
+                sig.get(),
+                sig.get(),
+                /*message_encoding=*/nullptr,
+                message,
+                &tree,
+                parents.size(),
+                parents.data()),
+            0);
+    };
+
+    /*
+        *   merge
+        |\
+        | * right
+        * | left
+        |/
+        * root
+     */
+    git_oid root, left, right, merge;
+    ASSERT_NO_FATAL_FAILURE(commit(root, "root", {}));
+    ASSERT_NO_FATAL_FAILURE(commit(left, "left", {&root}));
+    ASSERT_NO_FATAL_FAILURE(commit(right, "right", {&root}));
+    ASSERT_NO_FATAL_FAILURE(commit(merge, "merge", {&left, &right}));
+
+    auto rev = Hash::parseAny(git_oid_tostr_s(&merge), HashAlgorithm::SHA1);
+
+    /* `getRevCount` counts the root once, although it is reachable through both parents. */
+    ASSERT_EQ(openWriterPool()->getRevCount(rev), 4u);
+}
+
 TEST_F(GitUtilsTest, duplicateTreeEntries)
 {
     StringSink packSink;
@@ -244,7 +300,7 @@ TEST_F(GitUtilsTest, duplicateTreeEntries)
     /* https://git-scm.com/docs/pack-format */
     packSink("PACK");
     serialiseBigEndian(/*version=*/2u, packSink);
-    serialiseBigEndian(/*numObjects=*/5u, packSink);
+    serialiseBigEndian(/*numObjects=*/7u, packSink);
 
     auto writeBlobToPackfile = [&](std::string_view data) -> Hash {
         HashSink hashSink(HashAlgorithm::SHA1);
@@ -257,18 +313,17 @@ TEST_F(GitUtilsTest, duplicateTreeEntries)
     };
 
     auto writeTreeToPackfile = [&](std::span<const std::tuple<std::string, git::Mode, Hash>> entries) -> Hash {
-        using namespace std::string_literals;
         std::string tree;
 
         for (const auto & [name, mode, hash] : entries) {
-            tree += fmt("%o %s\0"s, std::to_underlying(mode), name);
+            tree += fmt("%o %s\0", std::to_underlying(mode), name);
             tree += std::string_view(reinterpret_cast<const char *>(hash.hash), hash.hashSize);
         }
 
         writeObjectPackHeader(/*OBJ_TREE=*/2, tree.size());
         packSink(compressObject(tree));
         HashSink treeHashSink(HashAlgorithm::SHA1);
-        treeHashSink(fmt("tree %d\0"s, tree.size()));
+        treeHashSink(fmt("tree %d\0", tree.size()));
         treeHashSink(tree);
         return treeHashSink.finish().hash;
     };
@@ -277,6 +332,8 @@ TEST_F(GitUtilsTest, duplicateTreeEntries)
     ASSERT_EQ(blob1.gitRev(), "32f95c0d1244a78b2be1bab8de17906fabb2c4a8");
     auto blob2 = writeBlobToPackfile("there");
     ASSERT_EQ(blob2.gitRev(), "c78ee1a5bdf46d22da300b68d50bc45c587c3293");
+    auto dummyTree = writeTreeToPackfile(
+        std::to_array<std::tuple<std::string, git::Mode, Hash>>({{"a.txt", git::Mode::Regular, blob1}}));
     auto tree1 = writeTreeToPackfile(
         std::to_array<std::tuple<std::string, git::Mode, Hash>>({
             {"a.txt", git::Mode::Regular, blob1},
@@ -286,12 +343,18 @@ TEST_F(GitUtilsTest, duplicateTreeEntries)
     auto tree2 = writeTreeToPackfile(
         std::to_array<std::tuple<std::string, git::Mode, Hash>>({
             /* Fake blob that actually points to a tree. */
-            {"a.txt", git::Mode::Regular, tree1},
+            {"a.txt", git::Mode::Regular, dummyTree},
         }));
     auto tree3 = writeTreeToPackfile(
         std::to_array<std::tuple<std::string, git::Mode, Hash>>({
             /* Fake tree that actually points to a blob. */
             {"fake-dir", git::Mode::Directory, blob1},
+        }));
+    auto topTree = writeTreeToPackfile(
+        std::to_array<std::tuple<std::string, git::Mode, Hash>>({
+            {"tree1", git::Mode::Directory, tree1},
+            {"tree2", git::Mode::Directory, tree2},
+            {"tree3", git::Mode::Directory, tree3},
         }));
 
     auto packHash = hashString(HashAlgorithm::SHA1, packSink.s);
@@ -326,26 +389,25 @@ TEST_F(GitUtilsTest, duplicateTreeEntries)
     ASSERT_EQ(::git_indexer_commit(indexer, &progress), 0);
 
     auto repo = openRepo();
-    auto accessor1 = repo->getAccessor(tree1, {}, getRepoName());
+    auto accessor1 = repo->getAccessor(topTree, {}, getRepoName());
 
-    auto throwCorruptedTree = ::testing::ThrowsMessage<Error>(
-        testing::HasSubstrIgnoreANSIMatcher("duplicated or incorrectly ordered tree entries"));
-    ASSERT_THAT([&] { accessor1->readDirectory(CanonPath::root); }, throwCorruptedTree);
-    ASSERT_THAT([&] { accessor1->readFile(CanonPath("a.txt")); }, throwCorruptedTree);
+    auto throwCorruptedTree = ::testing::ThrowsMessage<Error>(testing::HasSubstrIgnoreANSIMatcher("duplicate"));
+    ASSERT_THAT([&] { accessor1->readDirectory(CanonPath("tree1")); }, throwCorruptedTree);
+    ASSERT_THAT([&] { accessor1->readFile(CanonPath("tree1/a.txt")); }, throwCorruptedTree);
     /* The cache should be nuked on corrupted tree errors. */
-    ASSERT_THAT([&] { accessor1->readFile(CanonPath("a.txt")); }, throwCorruptedTree);
+    ASSERT_THAT([&] { accessor1->readFile(CanonPath("tree1/a.txt")); }, throwCorruptedTree);
 
-    auto accessor2 = repo->getAccessor(tree2, {}, getRepoName());
+    auto accessor2 = repo->getAccessor(topTree, {}, getRepoName());
     ASSERT_THAT(
-        [&] { accessor2->readFile(CanonPath("a.txt")); },
+        [&] { accessor2->readFile(CanonPath("tree2/a.txt")); },
         ::testing::ThrowsMessage<Error>(
-            testing::HasSubstrIgnoreANSIMatcher("'test-git-repo/a.txt' is not a regular file")));
+            testing::HasSubstrIgnoreANSIMatcher("'test-git-repo/tree2/a.txt' is not a regular file")));
 
-    auto accessor3 = repo->getAccessor(tree3, {}, getRepoName());
+    auto accessor3 = repo->getAccessor(topTree, {}, getRepoName());
     ASSERT_THAT(
-        [&] { accessor3->readDirectory(CanonPath("fake-dir")); },
+        [&] { accessor3->readDirectory(CanonPath("tree3/fake-dir")); },
         ::testing::ThrowsMessage<Error>(
-            testing::HasSubstrIgnoreANSIMatcher("'test-git-repo/fake-dir' is not a directory")));
+            testing::HasSubstrIgnoreANSIMatcher("'test-git-repo/tree3/fake-dir' is not a directory")));
 }
 
 TEST(GitUtils, isLegalRefName)

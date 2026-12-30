@@ -23,13 +23,22 @@ struct GitAccessorOptions
     bool smudgeLfs = false;
 };
 
+enum class GitObjectFormat : std::underlying_type_t<HashAlgorithm> {
+    SHA1 = std::to_underlying(HashAlgorithm::SHA1),
+    SHA256 = std::to_underlying(HashAlgorithm::SHA256),
+};
+
 struct GitRepo
 {
     virtual ~GitRepo() = default;
 
     struct Options
     {
-        bool create = false;
+        /**
+         * @brief Which algorithm to initialise the repository with.
+         * Use nullopt to indicate that an existing repository is to be used.
+         */
+        std::optional<GitObjectFormat> createWithAlgo = std::nullopt;
         bool bare = false;
         bool packfilesOnly = false;
         /**
@@ -40,11 +49,57 @@ struct GitRepo
         bool dontFindDeltas = false;
     };
 
+    /**
+     * @brief Open or initialise a git repository at @p path.
+     *
+     * @param path Location of the repository.
+     * @param options Options to initialise and open the repository with.
+     */
     static ref<GitRepo> openRepo(const std::filesystem::path & path, Options options);
+
+    /**
+     * Clone with --mirror, all refs/
+     */
+    struct AllRefs
+    {};
+
+    /**
+     * Clone the default branch (as if with HEAD:HEAD) refspec.
+     */
+    struct HeadRef
+    {};
+
+    using CloneVariant = std::variant<std::string, AllRefs, HeadRef>;
+
+    /**
+     * @brief `git clone` the repository from @p url into @p path and open it.
+     *
+     * Use this when you don't need to fetch the remote repository without knowing
+     * its object format.
+     *
+     * @param url Remote URL.
+     * @param howToClone How to clone the repository.
+     * @param shallow Whether to clone with --depth 1.
+     * @param path Location of the repository.
+     * @param options Options to open the repository with. GitRepo::Options::createWithAlgo must be std::nullopt.
+     */
+    static ref<GitRepo> cloneRepoInto(
+        const std::string & url,
+        const CloneVariant & howToClone,
+        bool shallow,
+        const std::filesystem::path & path,
+        Options options);
 
     virtual uint64_t getLastModified(const Hash & rev) = 0;
 
     virtual bool isShallow() = 0;
+
+    virtual GitObjectFormat getObjectFormat() const = 0;
+
+    /**
+     * The zero rev (see `gitZeroRev`) of this repo's object format.
+     */
+    Hash getZeroRev() const;
 
     /* Return the commit hash to which a ref points. */
     virtual Hash resolveRef(std::string ref) = 0;
@@ -63,7 +118,13 @@ struct GitRepo
 
     struct WorkdirInfo
     {
+        /* Whether any tracked file differs between HEAD and the index, or
+           between the index and the Git working directory.
+           getWorkdirInfo() does not look inside submodules. */
         bool isDirty = false;
+
+        /* The object format of the repo, which is configured independently of its commits, which may not exist yet. */
+        GitObjectFormat objectFormat;
 
         /* The checked out commit, or nullopt if there are no commits
            in the repo yet. */
@@ -81,6 +142,13 @@ struct GitRepo
 
         /* The submodules listed in .gitmodules of this workdir. */
         std::vector<Submodule> submodules;
+
+        /* No default constructor, so that every caller states the object
+           format. */
+        explicit WorkdirInfo(GitObjectFormat objectFormat)
+            : objectFormat(objectFormat)
+        {
+        }
     };
 
     virtual WorkdirInfo getWorkdirInfo() = 0;
@@ -92,6 +160,8 @@ struct GitRepo
 
     /* Get the ref that HEAD points to. */
     virtual std::optional<std::string> getWorkdirRef() = 0;
+
+    virtual bool isIgnored(const CanonPath & path) = 0;
 
     /**
      * Return the submodules of this repo at the indicated revision,
@@ -138,35 +208,11 @@ struct GitRepo
 
 struct GitRepoPool : merkle::FileSinkBuilder
 {
-    virtual ~GitRepoPool() = default;
+    ~GitRepoPool() override;
 
     static ref<GitRepoPool> create(const std::filesystem::path & path, GitRepo::Options options);
 
     virtual uint64_t getRevCount(const Hash & rev) = 0;
-};
-
-// A helper to ensure that we don't leak objects returned by libgit2.
-template<typename T>
-struct Setter
-{
-    T & t;
-    typename T::pointer p = nullptr;
-
-    Setter(T & t)
-        : t(t)
-    {
-    }
-
-    ~Setter()
-    {
-        if (p)
-            t = T(p);
-    }
-
-    operator typename T::pointer *()
-    {
-        return &p;
-    }
 };
 
 /**
@@ -178,5 +224,33 @@ struct Setter
  * that Git can make sense of.
  */
 bool isLegalRefName(const std::string & refName);
+
+/**
+ * @brief Parse a base16-encoded git hash (sha1 or sha256 oid).
+ *
+ * Both lowercase and uppercase encoding are accepted.
+ */
+Hash parseGitOid(std::string_view hashStr);
+
+/**
+ * The all-zero object id of an object format, which is what Git itself
+ * writes for "no object".
+ *
+ * It is arguably not a pretty solution, and on the C++ side, we prefer
+ * to use proper types instead of a sentinel object.
+ *
+ * That said, we cannot get rid of the all-zero object id, because we
+ * don't actually want to burden expressions with the possibility of
+ * a Nix `null` value, which would cause type errors only in corner
+ * cases, therefore leading to unreliable expressions.
+ *
+ * Notably, a Git working directory without commits gets it as its `rev`,
+ * so that an expression can read `rev` before the first commit.
+ *
+ * To illustrate, users should be able to write simple expressions for
+ * the common case of *having* an actual `rev`, and then use those in a
+ * `nix flake init` template before committing, for instance.
+ */
+Hash gitZeroRev(GitObjectFormat format);
 
 } // namespace nix

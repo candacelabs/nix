@@ -131,14 +131,11 @@ public:
      */
     [[nodiscard]] std::string to_string(HashFormat hashFormat, bool includeAlgo) const;
 
-    [[nodiscard]] std::string gitRev() const
-    {
-        return to_string(HashFormat::Base16, false);
-    }
+    [[nodiscard]] std::string gitRev() const;
 
     [[nodiscard]] std::string gitShortRev() const
     {
-        return std::string(to_string(HashFormat::Base16, false), 0, 7);
+        return std::string(gitRev(), 0, 7);
     }
 
     static Hash dummy;
@@ -159,13 +156,6 @@ Hash newHashAllowEmpty(std::string_view hashStr, std::optional<HashAlgorithm> ha
  */
 Hash hashString(
     HashAlgorithm ha, std::string_view s, const ExperimentalFeatureSettings & xpSettings = experimentalFeatureSettings);
-
-/**
- * Compute the hash of the given file, hashing its contents directly.
- *
- * (Metadata, such as the executable permission bit, is ignored.)
- */
-Hash hashFile(HashAlgorithm ha, const std::filesystem::path & path);
 
 /**
  * The final hash and the number of bytes digested.
@@ -233,7 +223,10 @@ private:
 
 public:
     HashSink(HashAlgorithm ha);
-    HashSink(const HashSink & h);
+    HashSink(const HashSink & h) = delete;
+    HashSink(HashSink && h) = delete;
+    HashSink & operator=(const HashSink & h) = delete;
+    HashSink & operator=(HashSink && h) = delete;
     ~HashSink();
     void writeUnbuffered(std::string_view data) override;
     HashResult finish() override;

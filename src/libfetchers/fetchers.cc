@@ -1,4 +1,5 @@
 #include "nix/fetchers/fetchers.hh"
+#include "nix/fetchers/git-utils.hh"
 #include "nix/store/store-api.hh"
 #include "nix/util/fs-sink.hh"
 #include "nix/store/build.hh"
@@ -12,6 +13,8 @@
 #include "nix/util/logging.hh"
 #include "nix/store/pathlocks.hh"
 #include "nix/util/environment-variables.hh"
+#include "nix/util/file-system.hh"
+#include "nix/util/signals.hh"
 
 #include <thread>
 #include <nlohmann/json.hpp>
@@ -375,9 +378,14 @@ std::pair<ref<SourceAccessor>, Input> Input::getAccessorUnchecked(const Settings
         {lockFilePath.string()}, fmt("waiting for another Nix process to finish fetching input '%s'...", to_string()));
     lock.setDeletion(true);
 
-    static auto inTest = getEnv("_NIX_TEST_CONCURRENT_FETCHES") == "1";
-    if (inTest)
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    /* Synchronisation point for testing, see tests/functional/tarball.sh:
+       hold the lock until the test creates this file. */
+    if (auto p = getEnv("_NIX_TEST_FETCH_LOCK_HELD_UNTIL")) {
+        while (!pathExists(*p)) {
+            checkInterrupt();
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
 
     auto [accessor, result] = scheme->getAccessor(settings, store, *this);
 
@@ -459,19 +467,10 @@ std::optional<std::string> Input::getRef() const
 
 std::optional<Hash> Input::getRev() const
 {
-    std::optional<Hash> hash = {};
+    if (auto s = maybeGetStrAttr(attrs, "rev"))
+        return parseGitOid(*s);
 
-    if (auto s = maybeGetStrAttr(attrs, "rev")) {
-        try {
-            hash = Hash::parseAnyPrefixed(*s);
-        } catch (BadHash & e) {
-            // Default to sha1 for backwards compatibility with existing
-            // usages (e.g. `builtins.fetchTree` calls or flake inputs).
-            hash = Hash::parseAny(*s, HashAlgorithm::SHA1);
-        }
-    }
-
-    return hash;
+    return std::nullopt;
 }
 
 std::optional<uint64_t> Input::getRevCount() const

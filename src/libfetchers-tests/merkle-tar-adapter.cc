@@ -24,7 +24,8 @@ public:
     void SetUp() override
     {
         tmpDir = createTempDir() / "test-git-repo";
-        repo = GitRepo::openRepo(tmpDir, {.create = true});
+        /* TODO: Parametrise by hash algorithm? */
+        repo = GitRepo::openRepo(tmpDir, {.createWithAlgo = GitObjectFormat::SHA1});
         delTmpDir = AutoDelete(tmpDir, true);
     }
 
@@ -38,7 +39,7 @@ public:
     {
         /* TODO: Make this a parametrised test and have a mock in-memory content
            addressed store othen than git. */
-        return GitRepoPool::create(tmpDir, {.create = false});
+        return GitRepoPool::create(tmpDir, {.createWithAlgo = std::nullopt});
     }
 
     ref<SourceAccessor> getAccessor(const Hash & hash) const
@@ -80,7 +81,7 @@ TEST_F(MerkleTarAdapterTest, single_file_at_root)
 
     // Wrap in a directory to verify content via accessor
     auto dirSink = pool->makeDirectorySink();
-    dirSink->insertChild("file", result);
+    dirSink->insertChild("file"_filename, result);
     auto dirHash = std::move(*dirSink).finalize();
 
     pool->flush();
@@ -114,7 +115,7 @@ TEST_F(MerkleTarAdapterTest, single_symlink)
 
     // Wrap in a directory to verify content via accessor
     auto dirSink = pool->makeDirectorySink();
-    dirSink->insertChild("link", result);
+    dirSink->insertChild("link"_filename, result);
     auto dirHash = std::move(*dirSink).finalize();
 
     pool->flush();
@@ -808,7 +809,7 @@ TEST_F(MerkleTarAdapterTest, last_wins_at_root)
 
     // Wrap to verify
     auto dirSink = pool->makeDirectorySink();
-    dirSink->insertChild("link", result);
+    dirSink->insertChild("link"_filename, result);
     auto dirHash = std::move(*dirSink).finalize();
 
     pool->flush();

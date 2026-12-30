@@ -4,7 +4,7 @@
 #include "nix/store/local-store.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/file-system.hh"
-#include "nix/util/muxable-pipe.hh"
+#include "nix/util/windows-async-pipe.hh"
 #include "nix/util/os-string.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/system-error.hh"
@@ -90,22 +90,16 @@ public:
     WindowsDerivationBuilderImpl(
         std::shared_ptr<BuildingStore> store,
         std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
-        DerivationBuilderParams params,
-        HANDLE ioport)
+        DerivationBuilderParams params)
         : DerivationBuilderImpl{store, std::move(miscMethods), std::move(params)}
-        , ioport{ioport}
     {
     }
 
-    /** The worker's I/O completion port, which the log pipe must be tied to. */
-    HANDLE ioport;
-
     /**
-     * The builder's merged stdout/stderr. A `MuxablePipe` because the worker
-     * waits on I/O completion ports, and `MuxablePipePollState::iterate` reads
-     * the pipe's `overlapped` state directly.
+     * The job object the builder runs in, set to kill it when this handle is
+     * closed, so that it dies with us rather than outliving the daemon.
      */
-    MuxablePipe builderPipe;
+    AutoCloseFD job;
 
     /* --- RestrictionContext --- */
 
@@ -143,7 +137,7 @@ public:
 
     /* --- DerivationBuilder --- */
 
-    std::optional<Descriptor> startBuild() override;
+    AutoCloseFD startBuild() override;
     BuilderExit unprepareBuild() override;
 
     void cleanupBuild(bool force) override
@@ -165,8 +159,13 @@ private:
     /** The builder's environment block. Not inherited from the parent. */
     OsString makeEnvBlock();
 
-    /** Start the builder. Sets `pid`. */
-    void spawnBuilder();
+    /**
+     * Start the builder. Sets `pid`.
+     *
+     * @param builderPipe The pipe for the builder's merged
+     * stdout/stderr. Its write side is closed once the builder has it.
+     */
+    void spawnBuilder(windows::AsyncPipe & builderPipe);
 };
 
 void WindowsDerivationBuilderImpl::deleteStalePath(const std::filesystem::path & path)
@@ -206,17 +205,34 @@ OsString WindowsDerivationBuilderImpl::makeEnvBlock()
     env[OS_STR("TEMPDIR")] = tmpDir.native();
     env[OS_STR("PWD")] = tmpDir.native();
     env[OS_STR("NIX_STORE")] = os(store->storeDir);
+    /* Many programs look for the user's profile, which a build has none of. */
+    env[OS_STR("USERPROFILE")] = tmpDir.native();
+
+    /* The maximum number of cores to utilize for parallel building. */
+    env[OS_STR("NIX_BUILD_CORES")] = os(fmt(
+        "%d",
+        settings.getLocalSettings().buildCores ? settings.getLocalSettings().buildCores : settings.getDefaultCores()));
 
     /* Most Windows programs, `cmd.exe` included, will not start without these, and
        system tools live outside the store so `PATH` is needed to find them at all.
        Impure: a derivation sees whatever else is on the builder's `PATH`. */
-    for (std::string_view name : {"SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT", "PATH"})
+    for (std::string_view name :
+         {"SystemRoot",
+          "SystemDrive",
+          "windir",
+          "COMSPEC",
+          "PATHEXT",
+          "PATH",
+          "NUMBER_OF_PROCESSORS",
+          "OS",
+          "PROCESSOR_ARCHITECTURE",
+          "PROCESSOR_ARCHITEW6432"})
         if (auto value = getEnvOs(os(name)))
             env[os(name)] = *value;
 
     /* The derivation's own environment wins over all of the above. */
     for (auto & [name, entry] : desugaredEnv.variables)
-        env[os(name)] = os(entry.value);
+        env[os(name)] = entry.prependBuildDirectory ? (tmpDir / os(entry.value)).native() : os(entry.value);
 
     OsString block;
     for (auto & [name, value] : env) {
@@ -231,7 +247,7 @@ OsString WindowsDerivationBuilderImpl::makeEnvBlock()
     return block;
 }
 
-void WindowsDerivationBuilderImpl::spawnBuilder()
+void WindowsDerivationBuilderImpl::spawnBuilder(windows::AsyncPipe & builderPipe)
 {
     using namespace nix::windows;
 
@@ -265,7 +281,8 @@ void WindowsDerivationBuilderImpl::spawnBuilder()
             NULL,
             /* Inherit handles, so the child gets the pipe. */
             TRUE,
-            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+            /* No console window pops up for console builders. */
+            CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
             envBlock.data(),
             tmpDir.native().c_str(),
             &startInfo,
@@ -280,12 +297,20 @@ void WindowsDerivationBuilderImpl::spawnBuilder()
 
     /* Put the child in a job object so it dies with us rather than leaking.
        Without this a runaway builder outlives the daemon. */
-    Descriptor job = CreateJobObjectW(NULL, NULL);
-    if (job == NULL) {
+    job = AutoCloseFD{CreateJobObjectW(NULL, NULL)};
+    if (!job) {
         TerminateProcess(processHandle.get(), 1);
         throw WinError("cannot create job object for builder");
     }
-    if (AssignProcessToJobObject(job, processHandle.get()) == FALSE) {
+    {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (SetInformationJobObject(job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits)) == FALSE) {
+            TerminateProcess(processHandle.get(), 1);
+            throw WinError("cannot set up job object for builder");
+        }
+    }
+    if (AssignProcessToJobObject(job.get(), processHandle.get()) == FALSE) {
         TerminateProcess(processHandle.get(), 1);
         throw WinError("cannot assign builder to job object");
     }
@@ -301,7 +326,7 @@ void WindowsDerivationBuilderImpl::spawnBuilder()
     builderPipe.writeSide.close();
 }
 
-std::optional<Descriptor> WindowsDerivationBuilderImpl::startBuild()
+AutoCloseFD WindowsDerivationBuilderImpl::startBuild()
 {
     /* There are no build users to contend over, so this never has to ask the
        caller to retry. */
@@ -322,6 +347,11 @@ std::optional<Descriptor> WindowsDerivationBuilderImpl::startBuild()
     /* A fresh build directory per attempt. */
     tmpDir = createTempDir(defaultTempDir(), "nix-build");
 
+    /* The files that "passAsFile", structured attrs and the like refer to,
+       by names relative to the build directory. */
+    for (const auto & [fileName, value] : desugaredEnv.extraFiles)
+        writeFile(tmpDir / OsFilename::fromPathThrowing(std::filesystem::path(fileName)).path(), value);
+
     /* Clear anything a previous failed build left at the output paths. */
     for (auto & [name, status] : initialOutputs)
         if (status.known)
@@ -329,15 +359,14 @@ std::optional<Descriptor> WindowsDerivationBuilderImpl::startBuild()
 
     miscMethods->openLogFile();
 
-    builderPipe.createAsyncPipe(ioport);
+    /* The builder's merged stdout/stderr. An overlapped pipe, so that
+       the read side can be handed to Boost.Asio. */
+    windows::AsyncPipe builderPipe;
+    builderPipe.createAsyncPipe();
 
-    spawnBuilder();
+    spawnBuilder(builderPipe);
 
-    /* The pipe owns the read handle, so the caller gets the pipe itself rather
-       than a duplicate that would be closed twice. */
-    builderOut = &builderPipe;
-
-    return builderPipe.readSide.get();
+    return std::move(builderPipe.readSide);
 }
 
 bool WindowsDerivationBuilderImpl::killChild()
@@ -359,7 +388,6 @@ BuilderExit WindowsDerivationBuilderImpl::unprepareBuild()
     int exitCode = pid.wait();
 
     miscMethods->closeLogFile();
-    miscMethods->childTerminated();
 
     return {.status = exitCode};
 }
@@ -369,11 +397,9 @@ BuilderExit WindowsDerivationBuilderImpl::unprepareBuild()
 DerivationBuilderUnique makeDerivationBuilder(
     std::shared_ptr<BuildingStore> store,
     std::shared_ptr<DerivationBuilderCallbacks> miscMethods,
-    DerivationBuilderParams params,
-    HANDLE ioport)
+    DerivationBuilderParams params)
 {
-    return DerivationBuilderUnique{
-        new WindowsDerivationBuilderImpl{store, std::move(miscMethods), std::move(params), ioport}};
+    return DerivationBuilderUnique{new WindowsDerivationBuilderImpl{store, std::move(miscMethods), std::move(params)}};
 }
 
 void DerivationBuilderDeleter::operator()(DerivationBuilder * builder) noexcept

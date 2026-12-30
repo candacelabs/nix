@@ -501,12 +501,47 @@ public:
      */
     void runDebugRepl(const Error * error, const Env & env, const Expr & expr);
 
+    /**
+     * Construct an error from a format string and its arguments.
+     */
     template<class T, typename... Args>
     [[nodiscard, gnu::noinline]]
-    EvalErrorBuilder<T> & error(const Args &... args)
+    EvalErrorBuilder<T> & error(FormatString<sizeof...(Args)> fs, const Args &... args)
     {
         // `EvalErrorBuilder::debugThrow` performs the corresponding `delete`.
-        return *new EvalErrorBuilder<T>(*this, args...);
+        return *new EvalErrorBuilder<T>(T(*this, fs, args...));
+    }
+
+    /**
+     * Construct an error with a message that is printed literally.
+     */
+    template<class T, RuntimeMessage S>
+    [[nodiscard, gnu::noinline]]
+    EvalErrorBuilder<T> & error(const S & msg)
+    {
+        return *new EvalErrorBuilder<T>(T(*this, msg));
+    }
+
+    /**
+     * Construct an error that takes only the `EvalState`.
+     */
+    template<class T>
+    [[nodiscard, gnu::noinline]]
+    EvalErrorBuilder<T> & error()
+    {
+        return *new EvalErrorBuilder<T>(T(*this));
+    }
+
+    /**
+     * Construct an error with arguments other than a message, such as
+     * `InvalidPathError(state, path)`.
+     */
+    template<class T, typename Arg, typename... Args>
+        requires(!std::is_convertible_v<const Arg &, std::string_view>)
+    [[nodiscard, gnu::noinline]]
+    EvalErrorBuilder<T> & error(const Arg & arg, const Args &... args)
+    {
+        return *new EvalErrorBuilder<T>(T(*this, arg, args...));
     }
 
     /**
@@ -591,8 +626,20 @@ public:
 
     /**
      * Variant which accepts relative paths too.
+     *
+     * @throws Error if @p path has no counterpart in the root filesystem;
+     * see `maybeRootCanonPath`.
      */
     SourcePath rootPath(std::string_view path);
+
+    /**
+     * The path in the root filesystem for the host path @p path
+     * (made absolute first), or `std::nullopt` if it has none.
+     *
+     * On Windows, the root filesystem is only the current drive, so
+     * paths on other drives have none.
+     */
+    static std::optional<CanonPath> maybeRootCanonPath(const std::filesystem::path & path);
 
     /**
      * Return a `SourcePath` that refers to `path` in the store.
@@ -770,10 +817,10 @@ public:
 
     template<typename... Args>
     [[gnu::noinline]]
-    void addErrorTrace(Error & e, const Args &... formatArgs) const;
+    void addErrorTrace(Error & e, FormatString<sizeof...(Args)> fs, const Args &... formatArgs) const;
     template<typename... Args>
     [[gnu::noinline]]
-    void addErrorTrace(Error & e, const PosIdx pos, const Args &... formatArgs) const;
+    void addErrorTrace(Error & e, const PosIdx pos, FormatString<sizeof...(Args)> fs, const Args &... formatArgs) const;
 
 public:
     /**
@@ -1008,6 +1055,32 @@ public:
 
     /**
      * Check that the call depth is within limits, and increment it, until the returned object is destroyed.
+     *
+     * # Stack frames of recursive functions
+     *
+     * `addCallDepth` counts the levels of a recursion; it does not measure the stack.
+     * A deep recursion ends in the `max-call-depth` error only if the stack lasts for that many levels.
+     * Otherwise it ends in a stack overflow.
+     *
+     * Doing everything in one function is elegant, but leads the compiler to produce a large stack frame.
+     * The frame has space for the locals and temporaries of the function's code, including the functions that were
+     * inlined into it.
+     * That space remains part of the frame while the function is in a recursive call, even for code that is done or
+     * that did not run.
+     * A compiler can let locals whose scopes do not overlap share space; in an ASan build, GCC gives each local whose
+     * address is taken its own.
+     *
+     * So when using recursion on the C++ stack, presumably bounded by `addCallDepth` try to:
+     *
+     * - Put code that does not make the recursive call in a separate function marked `[[gnu::noinline]]`.
+     *   That function does not run while a recursive call is in progress, so its locals do not take space away from
+     *   the recursion.
+     *
+     * - Mark the functions that are part of the recursion `[[gnu::noinline]]` as well.
+     *   Otherwise the compiler may choose to inline a mutual recursion, even if the inner call is not always part
+     *   of the recursion. This is the case when, for instance, recursing through `Value`, which has distinct mutually
+     *   recursive calls for list and for attrset, but naturally only one of these calls is made in any recursive
+     *   step, leading the locals of the other to waste stack space.
      */
     inline CallDepth addCallDepth(const PosIdx pos);
 

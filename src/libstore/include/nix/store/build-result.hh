@@ -78,12 +78,21 @@ public:
 
 public:
     /**
+     * Constructor taking a message that is used literally.
+     */
+    template<RuntimeMessage S>
+    BuildError(Status status, const S & msg)
+        : CloneableError(msg)
+        , status{status}
+    {
+    }
+
+    /**
      * Variadic constructor for throwing with format strings.
-     * Delegates to the string constructor after formatting.
      */
     template<typename... Args>
-    BuildError(Status status, Args &&... args)
-        : CloneableError(std::forward<Args>(args)...)
+    BuildError(Status status, FormatString<sizeof...(Args)> fs, const Args &... args)
+        : CloneableError(fs, args...)
         , status{status}
     {
     }
@@ -117,6 +126,31 @@ public:
 
     bool operator==(const BuildError &) const noexcept;
     std::strong_ordering operator<=>(const BuildError &) const noexcept;
+};
+
+/**
+ * The statistics of a build (e.g. its start time and CPU time).
+ */
+struct BuildTimings
+{
+    /**
+     * How many times this build was performed.
+     */
+    unsigned int timesBuilt = 0;
+
+    /**
+     * The start/stop times of the build (or one of the rounds, if it
+     * was repeated).
+     */
+    time_t startTime = 0, stopTime = 0;
+
+    /**
+     * User and system CPU time the build took.
+     */
+    std::optional<std::chrono::microseconds> cpuUser, cpuSystem;
+
+    bool operator==(const BuildTimings &) const noexcept = default;
+    auto operator<=>(const BuildTimings &) const noexcept = default;
 };
 
 struct BuildResult
@@ -178,20 +212,10 @@ struct BuildResult
     }
 
     /**
-     * How many times this build was performed.
+     * The statistics of the build (e.g. its start time and CPU time), if
+     * one was performed.
      */
-    unsigned int timesBuilt = 0;
-
-    /**
-     * The start/stop times of the build (or one of the rounds, if it
-     * was repeated).
-     */
-    time_t startTime = 0, stopTime = 0;
-
-    /**
-     * User and system CPU time the build took.
-     */
-    std::optional<std::chrono::microseconds> cpuUser, cpuSystem;
+    BuildTimings timings;
 
     bool operator==(const BuildResult &) const noexcept;
     std::strong_ordering operator<=>(const BuildResult &) const noexcept;

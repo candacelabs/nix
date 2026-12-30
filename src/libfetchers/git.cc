@@ -165,7 +165,13 @@ std::vector<PublicKey> getPublicKeys(const Attrs & attrs)
 
 } // end namespace
 
-static const Hash nullRev{HashAlgorithm::SHA1};
+/**
+ * Whether `rev` is the zero rev of the object format corresponding to `rev.algo`.
+ */
+static bool isZeroRev(const Hash & rev)
+{
+    return rev == Hash{rev.algo};
+}
 
 static LazyAttr makeLazyAttr(fun<ResolvedAttr()> compute)
 {
@@ -569,9 +575,12 @@ struct GitInputScheme : InputScheme
            the URL (which is never a `file` URL). */
         std::variant<std::filesystem::path, ParsedURL> location;
 
-        /* Working directory info: the complete list of files, and
-           whether the working directory is dirty compared to HEAD. */
-        GitRepo::WorkdirInfo workdirInfo;
+        /* Info about the Git working directory: the tracked files, and
+           whether it is dirty (see `GitRepo::WorkdirInfo::isDirty`).
+           Has a value if and only if the fetch reads the files of the
+           Git working directory, and not a commit. getRepoInfo() decides
+           that. */
+        std::optional<GitRepo::WorkdirInfo> workdirInfo;
 
         std::string locationToArg() const
         {
@@ -592,7 +601,7 @@ struct GitInputScheme : InputScheme
 
         void warnDirty(const Settings & settings) const
         {
-            if (workdirInfo.isDirty) {
+            if (workdirInfo && workdirInfo->isDirty) {
                 if (!settings.allowDirty)
                     throw Error("Git tree '%s' is dirty", locationToArg());
 
@@ -718,7 +727,8 @@ struct GitInputScheme : InputScheme
         }
 
         // If this is a local directory and no ref or revision is
-        // given, then allow the use of an unclean working tree.
+        // given, then fetch the files of the Git working directory,
+        // which may have uncommitted changes.
         if (auto repoPath = repoInfo.getPath(); !input.getRef() && !input.getRev() && repoPath)
             repoInfo.workdirInfo = GitRepo::getCachedWorkdirInfo(*repoPath);
 
@@ -795,21 +805,29 @@ struct GitInputScheme : InputScheme
         return *head;
     }
 
-    static MakeNotAllowedError makeNotAllowedError(std::filesystem::path repoPath)
+    static MakeNotAllowedError makeNotAllowedError(ref<GitRepo> repo, std::filesystem::path repoPath)
     {
-        return [repoPath{std::move(repoPath)}](const CanonPath & path) -> RestrictedPathError {
-            if (pathExists(repoPath / path.rel()))
-                return RestrictedPathError(
-                    "Path '%1%' in the repository %2% is not tracked by Git.\n"
-                    "\n"
-                    "To make it visible to Nix, run:\n"
-                    "\n"
-                    "git -C %2% add -N \"%1%\"",
-                    path.rel(),
-                    PathFmt(repoPath));
-            else
+        return [repo, repoPath{std::move(repoPath)}](const CanonPath & path) -> RestrictedPathError {
+            if (!pathExists(repoPath / path.rel()))
                 return RestrictedPathError(
                     "Path '%s' does not exist in Git repository %s.", path.rel(), PathFmt(repoPath));
+            if (repo->isIgnored(path))
+                return RestrictedPathError(
+                    "Path '%1%' in the repository %2% is ignored by Git.\n"
+                    "\n"
+                    "To find the rule that hides it from Nix, run:\n"
+                    "\n"
+                    "git -C %2% check-ignore -v \"%1%\"",
+                    path.rel(),
+                    PathFmt(repoPath));
+            return RestrictedPathError(
+                "Path '%1%' in the repository %2% is not tracked by Git.\n"
+                "\n"
+                "To make it visible to Nix, run:\n"
+                "\n"
+                "git -C %2% add -N \"%1%\"",
+                path.rel(),
+                PathFmt(repoPath));
         };
     }
 
@@ -830,61 +848,87 @@ struct GitInputScheme : InputScheme
     std::pair<ref<SourceAccessor>, Input>
     getAccessorFromCommit(const Settings & settings, Store & store, RepoInfo & repoInfo, Input && input) const
     {
-        assert(!repoInfo.workdirInfo.isDirty);
+        assert(!repoInfo.workdirInfo);
 
-        auto origRev = input.getRev();
+        const auto origRev = input.getRev();
+        const auto allRefs = getAllRefsAttr(input);
 
         auto originalRef = input.getRef();
         /* An exact revision can leave the default branch unresolved. With allRefs,
            fetching may make the cache's initial HEAD target resolvable. Preserve
            default-branch discovery and caching in that case, so later unpinned
            fetches do not mistake the initial HEAD for the remote default. */
-        bool usesDefaultRef = !originalRef && (!origRev || getAllRefsAttr(input));
+        bool usesDefaultRef = !originalRef && (!origRev || allRefs);
         bool shallow = getShallowAttr(input);
         auto ref = originalRef ? *originalRef : usesDefaultRef ? getDefaultRef(settings, repoInfo, shallow) : "HEAD";
         input.attrs.insert_or_assign("ref", ref);
 
         std::filesystem::path repoDir;
 
+        std::shared_ptr<GitRepo> repo;
+
         if (auto repoPath = repoInfo.getPath()) {
             repoDir = *repoPath;
+            repo = GitRepo::openRepo(repoDir, {});
             if (!input.getRev())
-                input.attrs.insert_or_assign("rev", GitRepo::openRepo(repoDir, {})->resolveRef(ref).gitRev());
+                input.attrs.insert_or_assign("rev", repo->resolveRef(ref).gitRev());
         } else {
-            auto repoUrl = std::get<ParsedURL>(repoInfo.location);
-            std::filesystem::path cacheDir = getCachePath(repoUrl.to_string(), shallow);
+            const std::string url = std::get<ParsedURL>(repoInfo.location).to_string();
+            std::filesystem::path cacheDir = getCachePath(url, shallow);
             repoDir = cacheDir;
             repoInfo.gitDir = ".";
 
             createDirs(cacheDir.parent_path());
-            PathLocks cacheDirLock({cacheDir.string()});
+            PathLocks cacheDirLock({cacheDir});
 
-            auto repo = GitRepo::openRepo(cacheDir, {.create = true, .bare = true});
+            /* This is a bit nuanced, since there are several cases:
+             *
+             * - We already have a local cache repo. Assume that it has the right object format.
+             *   This does mean that we can't recover for remotes that changed their object format.
+             *   In this case just open the repo.
+             * - We know the expected object format from the `rev`. In that case we can do `git fetch`
+             *   as always.
+             * - In the most annoying case, we don't know the object format from the context and git doesn't
+             *   expose an easy way to query which object format the remote advertises without expensive operations
+             *   like ls-remote. In this case we want to do `git clone` instead.
+             */
 
-            // We need to set the origin so resolving submodule URLs works
-            repo->setRemote("origin", repoUrl.to_string());
+            if (pathExists(cacheDir) || origRev) {
+                std::optional<GitObjectFormat> knownObjectFormat;
+                if (origRev)
+                    knownObjectFormat = static_cast<GitObjectFormat>(origRev->algo);
+                repo = GitRepo::openRepo(cacheDir, {.createWithAlgo = knownObjectFormat, .bare = true});
+                repo->setRemote("origin", url);
+            }
 
+            /* XXX: Are we absolutely sure operator/ won't do the nasty here? Maybe double check the ref. */
             auto localRefFile = ref.compare(0, 5, "refs/") == 0 ? cacheDir / ref : cacheDir / "refs/heads" / ref;
 
             bool doFetch = false;
             time_t now = time(nullptr);
 
-            /* If a rev was specified, we need to fetch if it's not in the
-               repo. */
-            if (auto rev = input.getRev()) {
-                doFetch = !repo->hasObject(*rev);
-            } else {
-                if (getAllRefsAttr(input)) {
-                    doFetch = true;
+            /* Figure out if we need to `git fetch` into an already initialised repository. */
+            if (repo) {
+                /* If a rev was specified, we need to fetch if it's not in the
+                   repo. */
+                if (origRev) {
+                    doFetch = !repo->hasObject(*origRev);
                 } else {
-                    /* If the local ref is older than 'tarball-ttl' seconds, do a
-                       git fetch to update the local ref to the remote ref. */
-                    auto st = maybeStat(localRefFile);
-                    doFetch = !st || !isCacheFileWithinTtl(settings, now, *st);
+                    if (getAllRefsAttr(input)) {
+                        doFetch = true;
+                    } else {
+                        /* If the local ref is older than 'tarball-ttl' seconds, do a
+                           git fetch to update the local ref to the remote ref. */
+                        auto st = maybeStat(localRefFile);
+                        doFetch = !st || !isCacheFileWithinTtl(settings, now, *st);
+                    }
                 }
             }
 
             if (doFetch) {
+                /* Fetch into an already initialised repository. */
+                assert(repo);
+
                 bool shallow = getShallowAttr(input);
                 try {
                     static constexpr std::string_view reservedRefNamespace =
@@ -900,7 +944,7 @@ struct GitInputScheme : InputScheme
                                     : ref == "HEAD"                   ? "HEAD:HEAD"
                                                                       : fmt("%1%:%1%", "refs/heads/" + ref);
 
-                    repo->fetch(repoUrl.to_string(), fetchRef, shallow);
+                    repo->fetch(url, fetchRef, shallow);
                 } catch (Error & e) {
                     if (!std::filesystem::exists(localRefFile))
                         throw;
@@ -916,9 +960,35 @@ struct GitInputScheme : InputScheme
                 } catch (Error & e) {
                     warn("could not update mtime for file %s: %s", PathFmt(localRefFile), e.info().msg);
                 }
-                if (usesDefaultRef && !storeCachedHead(repoUrl.to_string(), shallow, ref))
+                if (usesDefaultRef && !storeCachedHead(url, shallow, ref))
                     warn("could not update cached head '%s' for '%s'", ref, repoInfo.locationToArg());
+            } else if (!repo) {
+                /* Need to clone a repository from scratch. Note that the `git fetch` code path above is taken
+                   unconditionally when the object format is known from `rev`. Again, we do this because we operate
+                   under several constraints:
+                   - We must use the gli cli lest we have to reimplement a gazillion credential flows.
+                   - There's no git cli plumbing command to figure out the object-format that is not git ls-remote
+                     (which is incredibly wasteful - we don't need all the refs - only the object format).
+                   Using `git clone` seems like the option that goes the least against the flow. */
+
+                assert(!origRev);
+                bool shallow = getShallowAttr(input);
+
+                GitRepo::CloneVariant howToClone;
+                if (allRefs)
+                    howToClone = GitRepo::AllRefs{};
+                else if (ref.starts_with("refs/"))
+                    howToClone = ref;
+                else if (ref == "HEAD")
+                    howToClone = GitRepo::HeadRef{};
+                else
+                    howToClone = fmt("refs/heads/" + ref);
+
+                repo = GitRepo::cloneRepoInto(url, howToClone, shallow, cacheDir, {.bare = true});
             }
+
+            /* By this point we should have initialised a repository in the cache. */
+            assert(repo);
 
             if (auto rev = input.getRev()) {
                 if (!repo->hasObject(*rev))
@@ -937,7 +1007,7 @@ struct GitInputScheme : InputScheme
             // the remainder
         }
 
-        auto repo = GitRepo::openRepo(repoDir, {});
+        assert(repo);
 
         // FIXME: check whether rev is an ancestor of ref?
 
@@ -1019,26 +1089,29 @@ struct GitInputScheme : InputScheme
     {
         auto repoPath = repoInfo.getPath().value();
 
+        assert(repoInfo.workdirInfo);
+        auto & workdirInfo = *repoInfo.workdirInfo;
+
         /* Create mountpoints for the submodules. */
-        for (auto & submodule : repoInfo.workdirInfo.submodules)
-            repoInfo.workdirInfo.files.insert(submodule.path);
+        for (auto & submodule : workdirInfo.submodules)
+            workdirInfo.files.insert(submodule.path);
 
         auto repo = GitRepo::openRepo(repoPath, {});
 
         auto exportIgnore = getExportIgnoreAttr(input);
 
         ref<SourceAccessor> accessor =
-            repo->getAccessor(repoInfo.workdirInfo, {.exportIgnore = exportIgnore}, makeNotAllowedError(repoPath));
+            repo->getAccessor(workdirInfo, {.exportIgnore = exportIgnore}, makeNotAllowedError(repo, repoPath));
 
         /* If the repo has submodules, return a mounted input accessor
            consisting of the accessor for the top-level repo and, per
            submodule, either its workdir accessor or an empty directory
            where getAccessorFromCommit() would produce one (submodules
            disabled, or a gitlink without a .gitmodules entry). */
-        if (!repoInfo.workdirInfo.submodules.empty()) {
+        if (!workdirInfo.submodules.empty()) {
             std::map<CanonPath, nix::ref<SourceAccessor>> mounts;
 
-            for (auto & submodule : repoInfo.workdirInfo.submodules) {
+            for (auto & submodule : workdirInfo.submodules) {
                 if (!getSubmodulesAttr(input) || submodule.url.empty()) {
                     mounts.insert_or_assign(submodule.path, makeEmptyDirectorySourceAccessor());
                     continue;
@@ -1060,7 +1133,7 @@ struct GitInputScheme : InputScheme
                 /* If the submodule is dirty, mark this repo dirty as
                    well. */
                 if (!submoduleInput2.getRev())
-                    repoInfo.workdirInfo.isDirty = true;
+                    workdirInfo.isDirty = true;
 
                 mounts.insert_or_assign(submodule.path, submoduleAccessor);
             }
@@ -1069,18 +1142,18 @@ struct GitInputScheme : InputScheme
             accessor = makeMountedSourceAccessor(std::move(mounts));
         }
 
-        if (!repoInfo.workdirInfo.isDirty) {
+        if (!workdirInfo.isDirty) {
             auto repo = GitRepo::openRepo(repoPath, {});
 
             if (auto ref = repo->getWorkdirRef())
                 input.attrs.insert_or_assign("ref", *ref);
 
             /* Return a rev of 000... if there are no commits yet. */
-            auto rev = repoInfo.workdirInfo.headRev.value_or(nullRev);
+            auto rev = workdirInfo.headRev.value_or(gitZeroRev(workdirInfo.objectFormat));
 
             input.attrs.insert_or_assign("rev", rev.gitRev());
             if (!getShallowAttr(input)) {
-                if (rev == nullRev) {
+                if (!workdirInfo.headRev) {
                     input.attrs.insert_or_assign("revCount", uint64_t(0));
                 } else {
                     input.attrs.insert_or_assign("revCount", lazyRevCount(settings, repoInfo, repoPath, rev));
@@ -1091,9 +1164,9 @@ struct GitInputScheme : InputScheme
         } else {
             repoInfo.warnDirty(settings);
 
-            if (repoInfo.workdirInfo.headRev) {
-                input.attrs.insert_or_assign("dirtyRev", repoInfo.workdirInfo.headRev->gitRev() + "-dirty");
-                input.attrs.insert_or_assign("dirtyShortRev", repoInfo.workdirInfo.headRev->gitShortRev() + "-dirty");
+            if (workdirInfo.headRev) {
+                input.attrs.insert_or_assign("dirtyRev", workdirInfo.headRev->gitRev() + "-dirty");
+                input.attrs.insert_or_assign("dirtyShortRev", workdirInfo.headRev->gitShortRev() + "-dirty");
             }
 
             verifyCommit(input, nullptr);
@@ -1101,8 +1174,7 @@ struct GitInputScheme : InputScheme
 
         input.attrs.insert_or_assign(
             "lastModified",
-            repoInfo.workdirInfo.headRev ? getLastModified(settings, repoInfo, repoPath, *repoInfo.workdirInfo.headRev)
-                                         : 0);
+            workdirInfo.headRev ? getLastModified(settings, repoInfo, repoPath, *workdirInfo.headRev) : 0);
 
         return {accessor, std::move(input)};
     }
@@ -1123,9 +1195,9 @@ struct GitInputScheme : InputScheme
             throw UnimplementedError("exportIgnore and submodules are not supported together yet");
         }
 
-        auto [accessor, final] = input.getRef() || input.getRev() || !repoInfo.getPath()
-                                     ? getAccessorFromCommit(settings, store, repoInfo, std::move(input))
-                                     : getAccessorFromWorkdir(settings, store, repoInfo, std::move(input));
+        auto [accessor, final] = repoInfo.workdirInfo
+                                     ? getAccessorFromWorkdir(settings, store, repoInfo, std::move(input))
+                                     : getAccessorFromCommit(settings, store, repoInfo, std::move(input));
 
         return {accessor, std::move(final)};
     }
@@ -1141,20 +1213,21 @@ struct GitInputScheme : InputScheme
             return makeFingerprint(*rev);
         else {
             auto repoInfo = getRepoInfo(input);
-            if (auto repoPath = repoInfo.getPath(); repoPath && repoInfo.workdirInfo.submodules.empty()) {
+            auto & workdirInfo = repoInfo.workdirInfo;
+            if (auto repoPath = repoInfo.getPath(); repoPath && workdirInfo && workdirInfo->submodules.empty()) {
                 /* Calculate a fingerprint that takes into account the
                    deleted and modified/added files. */
                 HashSink hashSink{HashAlgorithm::SHA512};
-                for (auto & file : repoInfo.workdirInfo.dirtyFiles) {
+                for (auto & file : workdirInfo->dirtyFiles) {
                     writeString("modified:", hashSink);
                     writeString(file.abs(), hashSink);
                     dumpPath(*repoPath / file.rel(), hashSink);
                 }
-                for (auto & file : repoInfo.workdirInfo.deletedFiles) {
+                for (auto & file : workdirInfo->deletedFiles) {
                     writeString("deleted:", hashSink);
                     writeString(file.abs(), hashSink);
                 }
-                return makeFingerprint(repoInfo.workdirInfo.headRev.value_or(nullRev))
+                return makeFingerprint(workdirInfo->headRev.value_or(gitZeroRev(workdirInfo->objectFormat)))
                        + ";d=" + hashSink.finish().hash.to_string(HashFormat::Base16, false);
             }
             return std::nullopt;
@@ -1164,7 +1237,7 @@ struct GitInputScheme : InputScheme
     bool isLocked(const Settings & settings, const Input & input) const override
     {
         auto rev = input.getRev();
-        return rev && rev != nullRev;
+        return rev && !isZeroRev(*rev);
     }
 };
 

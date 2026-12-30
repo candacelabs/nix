@@ -2,7 +2,6 @@
 #include "nix/store/derivations.hh"
 #include "nix/store/derivation/aterm.hh"
 #include "nix/store/outputs-query.hh"
-#include "dotgraph.hh"
 #include "nix/store/globals.hh"
 #include "nix/store/store-open.hh"
 #include "nix/store/store-cast.hh"
@@ -12,7 +11,6 @@
 #include "nix/store/serve-protocol.hh"
 #include "nix/store/serve-protocol-connection.hh"
 #include "nix/main/shared.hh"
-#include "graphml.hh"
 #include "nix/cmd/legacy.hh"
 #include "nix/util/source-accessor.hh"
 #include "nix/store/globals.hh"
@@ -23,8 +21,13 @@
 #include "nix/util/error.hh"
 #include "nix/store/gc-store.hh"
 #include "nix/store/build.hh"
+#include "nix/util/logging.hh"
+
+#include "dotgraph.hh"
+#include "graphml.hh"
 
 #include "man-pages.hh"
+#include "stdio-descriptors-private.hh"
 
 #ifndef _WIN32 // TODO implement on Windows or provide allowed-to-noop interface
 #  include "nix/util/monitor-fd.hh"
@@ -891,8 +894,9 @@ static void opServe(Strings opFlags, Strings opArgs)
     if (!opArgs.empty())
         throw UsageError("no arguments expected");
 
-    FdSource in(STDIN_FILENO);
-    FdSink out(getStandardOutput());
+    auto [fromFd, toFd] = takeStdioDescriptors();
+    FdSource in(fromFd.get());
+    FdSink out(toFd.get());
 
     /* Exchange the greeting. */
     ServeProto::Version clientVersion = ServeProto::BasicServerConnection::handshake(out, in, ServeProto::latest);
@@ -1066,7 +1070,7 @@ static void opServe(Strings opFlags, Strings opArgs)
                 info.deriver = store->parseStorePath(deriver);
             info.references = ServeProto::Serialise<StorePathSet>::read(*store, rconn);
             in >> info.registrationTime >> info.narSize >> info.ultimate;
-            info.sigs = ServeProto::Serialise<std::set<Signature>>::read(*store, rconn);
+            info.sigs = ServeProto::Serialise<NamedSignatures>::read(*store, rconn);
             info.ca = ContentAddress::parseOpt(readString(in));
 
             if (info.narSize == 0)
@@ -1101,13 +1105,14 @@ static void opGenerateBinaryCacheKey(Strings opFlags, Strings opArgs)
         throw UsageError("three arguments expected");
     auto i = opArgs.begin();
     std::string keyName = *i++;
+    key_name::validate(keyName);
     std::string secretKeyFile = *i++;
     std::string publicKeyFile = *i++;
 
-    auto secretKey = SecretKey::generate(keyName);
+    auto signer = crypto::SecretKey::generate();
 
-    writeFile(publicKeyFile, secretKey.toPublicKey().to_string(), 0666, FsSync::Yes);
-    writeFile(secretKeyFile, secretKey.to_string(), 0600, FsSync::Yes);
+    writeFile(publicKeyFile, named_public_key::render(keyName, *signer->getPublicKey()), 0666, FsSync::Yes);
+    writeFile(secretKeyFile, named_secret_key::render(keyName, *signer), 0600, FsSync::Yes);
 }
 
 static void opVersion(Strings opFlags, Strings opArgs)

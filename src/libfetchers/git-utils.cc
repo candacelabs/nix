@@ -10,6 +10,7 @@
 #include "nix/util/os-string.hh"
 #include "nix/util/processes.hh"
 #include "nix/util/signals.hh"
+#include "nix/util/terminal.hh"
 #include "nix/util/users.hh"
 #include "nix/util/sync.hh"
 #include "nix/util/strings.hh"
@@ -17,6 +18,7 @@
 #include "nix/util/thread-pool.hh"
 #include "nix/util/pool.hh"
 #include "nix/util/deleter.hh"
+#include "nix/util/logging.hh"
 
 #include <git2/version.h>
 #include <git2/attr.h>
@@ -28,6 +30,7 @@
 #include <git2/describe.h>
 #include <git2/errors.h>
 #include <git2/global.h>
+#include <git2/ignore.h>
 #include <git2/index.h>
 #include <git2/indexer.h>
 #include <git2/object.h>
@@ -44,10 +47,15 @@
 #include <git2/sys/mempack.h>
 #include <git2/tag.h>
 #include <git2/tree.h>
+/* TODO: Switch to git_status_workdir API. */
+#if LIBGIT2_VERSION_CHECK(2, 0, 0)
+#  include <git2/deprecated.h>
+#endif
 
 #include <boost/unordered/concurrent_flat_set.hpp>
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <boost/unordered/unordered_flat_set.hpp>
+#include <cstring>
 #include <iostream>
 #include <regex>
 #include <ranges>
@@ -59,7 +67,10 @@ struct hash<git_oid>
 {
     size_t operator()(const git_oid & oid) const
     {
-        return *(size_t *) oid.id;
+        size_t res;
+        /* `id` is a byte array, not aligned for `size_t`. */
+        std::memcpy(&res, oid.id /* the raw git hash */, sizeof(res));
+        return res;
     }
 };
 
@@ -85,22 +96,23 @@ namespace {
 struct GitError final : public CloneableError<GitError, Error>
 {
     template<typename... Ts>
-    GitError(const git_error & error, Ts &&... args)
+    GitError(const git_error & error, FormatString<sizeof...(Ts)> fs, const Ts &... args)
         : CloneableError("")
     {
-        auto hf = HintFmt(std::forward<Ts>(args)...);
+        auto hf = HintFmt(fs, args...);
         err.msg = HintFmt("%1%: %2% (libgit2 error code = %3%)", Uncolored(hf.str()), error.message, error.klass);
     }
 
     template<typename... Ts>
-    GitError(Ts &&... args)
+    GitError(FormatString<sizeof...(Ts)> fs, const Ts &... args)
         : GitError(
               []() -> const git_error & {
                   const git_error * p = git_error_last();
                   assert(p && "git_error_last() is unexpectedly null");
                   return *p;
               }(),
-              std::forward<Ts>(args)...)
+              fs,
+              args...)
     {
     }
 };
@@ -142,7 +154,6 @@ typedef std::unique_ptr<git_object, Deleter<git_object_free>> Object;
 typedef std::unique_ptr<git_commit, Deleter<git_commit_free>> Commit;
 typedef std::unique_ptr<git_reference, Deleter<git_reference_free>> Reference;
 typedef std::unique_ptr<git_describe_result, Deleter<git_describe_result_free>> DescribeResult;
-typedef std::unique_ptr<git_status_list, Deleter<git_status_list_free>> StatusList;
 typedef std::unique_ptr<git_remote, Deleter<git_remote_free>> Remote;
 typedef std::unique_ptr<git_config, Deleter<git_config_free>> GitConfig;
 typedef std::unique_ptr<git_config_backend, decltype([](git_config_backend * backend) {
@@ -156,20 +167,27 @@ typedef std::unique_ptr<git_packbuilder, Deleter<git_packbuilder_free>> PackBuil
 typedef std::unique_ptr<git_indexer, Deleter<git_indexer_free>> Indexer;
 typedef std::unique_ptr<git_index, Deleter<git_index_free>> Index;
 
+#if LIBGIT2_VERSION_CHECK(2, 0, 0)
+static GitObjectFormat toObjectFormat(git_oid_t type)
+{
+    switch (type) {
+    case GIT_OID_SHA1:
+        return GitObjectFormat::SHA1;
+#  if LIBGIT2_VERSION_CHECK(2, 0, 0)
+    case GIT_OID_SHA256:
+        return GitObjectFormat::SHA256;
+#  endif
+    default:
+        unreachable();
+    }
+}
+#endif
+
 static Hash toHash(const git_oid & oid)
 {
     HashAlgorithm algo;
 #if LIBGIT2_VERSION_CHECK(2, 0, 0)
-    switch (oid.type) {
-    case GIT_OID_SHA1:
-        algo = HashAlgorithm::SHA1;
-        break;
-    case GIT_OID_SHA256:
-        algo = HashAlgorithm::SHA256;
-        break;
-    default:
-        unreachable();
-    }
+    algo = static_cast<HashAlgorithm>(toObjectFormat(static_cast<git_oid_t>(oid.type)));
 #else
     algo = HashAlgorithm::SHA1;
 #endif
@@ -209,8 +227,14 @@ static git_oid hashToOID(const Hash & hash)
            The only failure mode is us specifying an invalid `type` parameter. */
         unreachable();
 #else
-    if (git_oid_fromstr(&oid, hash.gitRev().c_str()))
-        throw GitError("cannot convert '%s' to a Git OID", hash.gitRev());
+    /* Just a helpful suggestion to update the build configuration. */
+    if (hash.algo == HashAlgorithm::SHA256)
+        throw Error("nix needs to be built against libgit2 >= 2.0 for sha256 oid support");
+    if (hash.algo != HashAlgorithm::SHA1)
+        throw Error("unsupported hash algorithm for Git: %s", printHashAlgo(hash.algo));
+    if (git_oid_fromraw(&oid, hash.hash))
+        /* See above for why. */
+        unreachable();
 #endif
     return oid;
 }
@@ -303,29 +327,123 @@ static void initRepoAtomically(std::filesystem::path & path, GitRepo::Options op
     if (pathExists(path))
         return;
 
-    if (!options.create)
+    if (!options.createWithAlgo)
         throw Error("Git repository %s does not exist.", PathFmt(path));
 
     std::filesystem::path tmpDir = createTempDir(path.parent_path());
     AutoDelete delTmpDir(tmpDir, true);
     Repository tmpRepo;
+    std::string tmpDirString = tmpDir.string();
 
-    if (git_repository_init(Setter(tmpRepo), tmpDir.string().c_str(), options.bare))
-        throw GitError("creating Git repository %s", PathFmt(path));
-    try {
-        std::filesystem::rename(tmpDir, path);
-    } catch (std::filesystem::filesystem_error & e) {
-        // Someone may race us to create the repository.
-        if (e.code() == std::errc::file_exists
-            // `path` may be attempted to be deleted by s::f::rename, in which case the code is:
-            || e.code() == std::errc::directory_not_empty) {
-            return;
-        } else
-            throw SystemError(
-                e.code(), "moving temporary git repository from %s to %s", PathFmt(tmpDir), PathFmt(path));
+#if LIBGIT2_VERSION_CHECK(2, 0, 0)
+    git_repository_init_options opts = GIT_REPOSITORY_INIT_OPTIONS_INIT;
+    switch (*options.createWithAlgo) {
+    case GitObjectFormat::SHA1:
+        opts.oid_type = GIT_OID_SHA1;
+        break;
+    case GitObjectFormat::SHA256:
+        opts.oid_type = GIT_OID_SHA256;
+        break;
+    default:
+        unreachable();
     }
-    // we successfully moved the repository, so the temporary directory no longer exists.
-    delTmpDir.cancel();
+    opts.flags |= GIT_REPOSITORY_INIT_MKPATH | GIT_REPOSITORY_INIT_NO_REINIT;
+    if (options.bare)
+        opts.flags |= GIT_REPOSITORY_INIT_BARE;
+    if (git_repository_init_ext(Setter(tmpRepo), requireCString(tmpDirString), &opts))
+        throw GitError("creating Git repository %s", PathFmt(path));
+#else
+    if (options.createWithAlgo != GitObjectFormat::SHA1)
+        throw Error("nix needs to be built against libgit2 >= 2.0 for sha256 oid support");
+    if (git_repository_init(Setter(tmpRepo), requireCString(tmpDirString), options.bare))
+        throw GitError("creating Git repository %s", PathFmt(path));
+#endif
+
+    std::error_code ec;
+    rename(tmpDir, path, ec);
+    if (ec) {
+        /* ENOTEMPTY or EEXIST: path is a nonempty directory. */
+        if (ec != std::errc::file_exists && ec != std::errc::directory_not_empty)
+            throw SystemError(ec, "moving temporary git repository from %s to %s", PathFmt(tmpDir), PathFmt(path));
+        /* Lost the race. */
+        delTmpDir.deletePath();
+    } else {
+        /* We won the race. */
+        delTmpDir.cancel();
+    }
+}
+
+static void unpackGitRefs(::git_repository * repo)
+{
+    const auto repoDir = std::filesystem::path(::git_repository_path(repo));
+    const auto packedRefsFile = repoDir / "packed-refs";
+    /* Nothing to do. */
+    if (!pathExists(packedRefsFile))
+        return;
+
+    struct State
+    {
+        ::git_repository * repo;
+        std::exception_ptr err;
+        std::vector<Reference> refs;
+    };
+
+    State state{repo};
+
+    int ec = ::git_reference_foreach(
+        repo,
+        +[](::git_reference * ref, void * payload) -> int {
+            State & state = *static_cast<State *>(payload);
+            try {
+                checkInterrupt();
+                Reference ref2;
+                if (::git_reference_dup(Setter(ref2), ref))
+                    throw GitError("dupping git_reference");
+                state.refs.push_back(std::move(ref2));
+                return GIT_OK;
+            } catch (...) {
+                state.err = std::current_exception();
+                return GIT_EUSER;
+            }
+        },
+        &state);
+
+    if (ec) {
+        checkInterrupt();
+        if (state.err)
+            std::rethrow_exception(state.err);
+        throw GitError("iterating over references");
+    }
+
+    unlink(packedRefsFile);
+
+    for (const auto & ref : state.refs) {
+        checkInterrupt();
+        const char * name = ::git_reference_name(ref.get());
+        const auto type = ::git_reference_type(ref.get());
+        Reference unpackedRef;
+
+        switch (type) {
+        case GIT_REFERENCE_DIRECT: {
+            const auto * target = ::git_reference_target(ref.get());
+            assert(target);
+            if (::git_reference_create(Setter(unpackedRef), state.repo, name, target, /*force=*/1, nullptr))
+                throw GitError("unpacking reference '%s'", name);
+            break;
+        }
+        case GIT_REFERENCE_SYMBOLIC: {
+            const auto * target = ::git_reference_symbolic_target(ref.get());
+            assert(target);
+            if (::git_reference_symbolic_create(Setter(unpackedRef), state.repo, name, target, /*force=*/1, nullptr))
+                throw GitError("unpacking reference '%s'", name);
+            break;
+        }
+        case GIT_REFERENCE_INVALID:
+        case GIT_REFERENCE_ALL:
+        default:
+            unreachable();
+        }
+    }
 }
 
 struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
@@ -572,6 +690,15 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
         return git_repository_is_shallow(*this);
     }
 
+    GitObjectFormat getObjectFormat() const override
+    {
+#if LIBGIT2_VERSION_CHECK(2, 0, 0)
+        return toObjectFormat(git_repository_oid_type(repo.get()));
+#else
+        return GitObjectFormat::SHA1;
+#endif
+    }
+
     void setRemote(const std::string & name, const std::string & url) override
     {
         if (git_remote_set_url(*this, requireCString(name), requireCString(url)))
@@ -641,7 +768,7 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
 
     WorkdirInfo getWorkdirInfo() override
     {
-        WorkdirInfo info;
+        WorkdirInfo info{getObjectFormat()};
 
         /* Get the head revision, if any. */
         git_oid headRev;
@@ -709,6 +836,14 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
         return std::nullopt;
     }
 
+    bool isIgnored(const CanonPath & path) override
+    {
+        int ignored;
+        if (git_ignore_path_is_ignored(&ignored, *this, path.rel_c_str()))
+            throw GitError("checking whether '%s' is ignored", path);
+        return ignored;
+    }
+
     std::vector<std::tuple<Submodule, Hash>> getSubmodules(const Hash & rev, bool exportIgnore) override;
 
     std::string resolveSubmoduleUrl(const std::string & url) override
@@ -767,13 +902,14 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
             OS_STR("--git-dir"),
             OS_STR("."),
             OS_STR("fetch"),
-            OS_STR("--progress"),
             OS_STR("--force"),
         };
         if (shallow) {
             gitArgs.push_back(OS_STR("--depth"));
             gitArgs.push_back(OS_STR("1"));
         }
+        if (isTTY(getStandardError()))
+            gitArgs.push_back(OS_STR("--progress"));
         gitArgs.push_back(OS_STR("--"));
         gitArgs.push_back(string_to_os_string(url));
         gitArgs.push_back(string_to_os_string(refspec));
@@ -789,6 +925,8 @@ struct GitRepoImpl : GitRepo, std::enable_shared_from_this<GitRepoImpl>
 
         if (status > 0)
             throw Error("Failed to fetch git repository '%s'", url);
+
+        unpackGitRefs(*this);
     }
 
     void verifyCommit(const Hash & rev, const std::vector<fetchers::PublicKey> & publicKeys) override
@@ -907,6 +1045,91 @@ ref<GitRepo> GitRepo::openRepo(const std::filesystem::path & path, GitRepo::Opti
     return make_ref<GitRepoImpl>(path, options);
 }
 
+ref<GitRepo> GitRepo::cloneRepoInto(
+    const std::string & url,
+    const CloneVariant & howToClone,
+    bool shallow,
+    const std::filesystem::path & path,
+    Options options)
+{
+    assert(options.bare); /* Non-bare clones are not implemented. */
+
+    Activity act(*logger, lvlTalkative, actFetchTree, fmt("cloning Git repository '%s'", url));
+
+    OsStrings gitArgs = {
+        OS_STR("clone"),
+        OS_STR("--no-tags"),
+    };
+
+    if (options.bare)
+        gitArgs.push_back(OS_STR("--bare"));
+
+    if (shallow) {
+        gitArgs.push_back(OS_STR("--depth"));
+        gitArgs.push_back(OS_STR("1"));
+    }
+
+    std::visit(
+        overloaded{
+            [&](const std::string & ref) {
+                gitArgs.push_back(OS_STR("--revision"));
+                assert(!ref.starts_with('-')); /* Just to be safe. */
+                gitArgs.push_back(string_to_os_string(ref));
+            },
+            [&](const GitRepo::AllRefs) { gitArgs.push_back(OS_STR("--mirror")); },
+            [&](const GitRepo::HeadRef) { gitArgs.push_back(OS_STR("--single-branch")); },
+        },
+        howToClone);
+
+    if (isTTY(getStandardError()))
+        gitArgs.push_back(OS_STR("--progress"));
+
+    /* Now only positional arguments. */
+    gitArgs.push_back(OS_STR("--"));
+    gitArgs.push_back(string_to_os_string(url));
+    gitArgs.push_back(path.native());
+
+    auto [status, _] = runProgram({
+        .spawnOptions =
+            {
+                .program = GIT_PROGRAM,
+                .args = gitArgs,
+            },
+        .isInteractive = true,
+    });
+
+    if (!statusOk(status))
+        throw Error("Failed to fetch git repository '%s'", url);
+
+    auto repo = GitRepo::openRepo(path, {}).dynamic_pointer_cast<GitRepoImpl>();
+
+    /* TODO: Is this really needed with `git clone`? */
+    repo->setRemote("origin", url);
+
+    unpackGitRefs(*repo);
+
+    std::visit(
+        overloaded{
+            [&](const std::string & refName) {
+                git_oid headOid;
+                if (::git_reference_name_to_id(&headOid, *repo, "HEAD"))
+                    throw GitError("resolving HEAD");
+                Reference ref;
+                if (::git_reference_create(Setter(ref), *repo, requireCString(refName), &headOid, 1, nullptr))
+                    throw GitError("creating git reference '%s'", refName);
+                if (::git_repository_set_head(*repo, requireCString(refName)))
+                    throw GitError("setting HEAD to '%s'", refName);
+            },
+            [&](const auto &) {},
+        },
+        howToClone);
+
+    /* TODO: Check options.createWithAlgo and that the object format matches the
+       expected one. We don't currently use that code path however. */
+
+    return ref<GitRepoImpl>(std::move(repo));
+}
+
 /**
  * Raw git tree input accessor.
  */
@@ -1007,7 +1230,7 @@ public:
             return Stat{.type = tDirectory};
 
         else
-            throw Error("file '%s' has an unsupported Git file type");
+            throw Error("file '%s' has an unsupported Git file type", showPath(path));
     }
 
     DirEntries readDirectory(const CanonPath & path) override
@@ -1058,7 +1281,7 @@ public:
                         }
                         NIX_INCOMPLETE_SWITCH_END
 
-                        auto [it, inserted] = res.emplace(name.rel(), type);
+                        auto [it, inserted] = res.emplace(Filename{*name.baseName()}, type);
                         /* Should be structurally unreachable combined with the comparison above. */
                         if (!inserted)
                             throw Error("duplicate tree entry '%1%'", showPath(path / name));
@@ -1473,15 +1696,11 @@ struct GitDirectorySinkImpl : merkle::DirectorySinkWithFinalize
             throw GitError("creating a tree builder");
     }
 
-    void insertChild(std::string_view name, merkle::TreeEntry entry) override
+    void insertChild(FilenameView name, merkle::TreeEntry entry) override
     {
         auto oid = hashToOID(entry.hash);
         if (git_treebuilder_insert(
-                nullptr,
-                builder.get(),
-                requireCString(std::string(name)),
-                &oid,
-                static_cast<git_filemode_t>(entry.mode)))
+                nullptr, builder.get(), std::string(name.str()).c_str(), &oid, static_cast<git_filemode_t>(entry.mode)))
             throw GitError("adding '%s' to a tree builder", name);
     }
 
@@ -1745,6 +1964,8 @@ struct GitRepoPoolImpl : GitRepoPool
     }
 };
 
+GitRepoPool::~GitRepoPool() = default;
+
 ref<GitRepoPool> GitRepoPool::create(const std::filesystem::path & path, GitRepo::Options options)
 {
     return make_ref<GitRepoPoolImpl>(path, options);
@@ -1799,7 +2020,7 @@ static std::filesystem::path tarballCacheDir()
 }
 
 static constexpr GitRepo::Options tarballCacheOptions{
-    .create = true,
+    .createWithAlgo = GitObjectFormat::SHA1,
     .bare = true,
     .packfilesOnly = true,
     /* Tarball unpacking is not expected to benefit from deltas much,
@@ -1867,6 +2088,37 @@ bool isLegalRefName(const std::string & refName)
     }
 
     return false;
+}
+
+Hash GitRepo::getZeroRev() const
+{
+    return gitZeroRev(getObjectFormat());
+}
+
+Hash gitZeroRev(GitObjectFormat format)
+{
+    return Hash{static_cast<HashAlgorithm>(format)};
+}
+
+Hash parseGitOid(std::string_view hashStr)
+{
+    HashAlgorithm algo;
+    switch (hashStr.size()) {
+    case 40:
+        algo = HashAlgorithm::SHA1;
+        break;
+    case 64:
+        algo = HashAlgorithm::SHA256;
+        break;
+    default:
+        throw Error("invalid git hash '%s': expected 40 or 64 hex characters, but got %d", hashStr, hashStr.size());
+    }
+
+    Hash hash(algo);
+    auto bytes = base16::decode(hashStr);
+    assert(hash.hashSize == bytes.size()); /* Just to be safe. */
+    std::memcpy(hash.hash, bytes.data(), hash.hashSize);
+    return hash;
 }
 
 const std::filesystem::path & gitProgram()

@@ -9,6 +9,7 @@
 #include "nix/store/remote-store-connection.hh"
 #include "nix/store/store-open.hh"
 #include "nix/util/serialise.hh"
+#include "nix/util/file-descriptor.hh"
 #include "nix/util/strings.hh"
 #include "nix/store/globals.hh"
 #include "nix/util/config-global.hh"
@@ -16,10 +17,12 @@
 #include "nix/cmd/legacy.hh"
 #include "nix/cmd/unix-socket-server.hh"
 #include "nix/store/daemon.hh"
-#include "man-pages.hh"
 #include "nix/util/socket.hh"
 #include "nix/util/current-process.hh"
 #include "nix/util/system-error.hh"
+
+#include "man-pages.hh"
+#include "stdio-descriptors-private.hh"
 
 #include <algorithm>
 #include <climits>
@@ -425,9 +428,10 @@ static void daemonLoop(
                 };
 
                 printInfo(
-                    (std::string) "accepted connection from pid %1%, user %2%" + (trusted ? " (trusted)" : ""),
+                    "accepted connection from pid %1%, user %2%%3%",
                     peer.pid ? std::to_string(*peer.pid) : "<unknown>",
-                    userName.value_or("<unknown>"));
+                    userName.value_or("<unknown>"),
+                    trusted ? " (trusted)" : "");
 
                 OsStrings args = {
                     OS_STR("--stdio"),
@@ -520,13 +524,19 @@ static void forwardStdioConnection(RemoteStore & store)
  * Unlike `forwardStdioConnection()` we do process commands ourselves in
  * this case, not delegating to another daemon.
  *
+ * Note that this function takes ownership of previous stdin/stdout file descriptors
+ * and replaces them with `/dev/null` to avoid accidentally inheriting both
+ * ends of the connection FDs when spawning subprocesses. We already practice
+ * fd hygiene but not when it comes to stdio file descriptors.
+ *
  * @param trustClient Whether to trust the client. Forwarded directly to
  * `processConnection()`.
  */
 static void processStdioConnection(ref<Store> store, TrustedFlag trustClient)
 {
+    auto [fromFd, toFd] = takeStdioDescriptors();
     processConnection(
-        store, FdSource(STDIN_FILENO), FdSink(STDOUT_FILENO), trustClient, daemon::RecursiveFlag::NotRecursive);
+        store, FdSource(fromFd.get()), FdSink(toFd.get()), trustClient, daemon::RecursiveFlag::NotRecursive);
 }
 
 /**

@@ -11,6 +11,7 @@
   nix-store-test-support,
   sqlite,
   openssl,
+  python3,
 
   rapidcheck,
   gtest,
@@ -88,10 +89,13 @@ mkMesonExecutable (finalAttrs: {
         in
         runCommand "${finalAttrs.pname}-run"
           {
+            __structuredAttrs = true;
+            strictDeps = true;
             meta.broken = withUnitTests && !stdenv.hostPlatform.emulatorAvailable buildPackages;
             nativeBuildInputs = lib.optionals withUnitTests [
               writableTmpDirAsHomeHook
               openssl
+              python3
             ];
           }
           (
