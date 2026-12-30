@@ -116,7 +116,8 @@ public:
 
           Normally Nix attempts to open the store database in read-write mode, even for querying (when write access is not needed), causing it to fail if the database is on a read-only filesystem.
 
-          Enable read-only mode to disable locking and open the SQLite database with the [`immutable` parameter](https://www.sqlite.org/c3ref/open.html) set.
+          Read-only mode disables locking. SQLite uses the [`immutable` parameter](https://www.sqlite.org/c3ref/open.html).
+          PostgreSQL requires an existing store identity and opens the session with read-only transactions.
 
           > **Warning**
           > Do not use this unless the filesystem is read-only.
